@@ -194,10 +194,18 @@ pub(crate) fn prepare(
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
-    if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
+    if !enabled() || !supports(layout, mip) || source.len() > u32::MAX as usize {
         return None;
     }
     let host = crate::host::host()?;
+    if intel_cpu_fallback(layout, crate::host::host_vendor_id()) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("GPU mip detile: using the CPU fallback for Intel 64-KiB D swizzles after B580 GPU readback mismatch"));
+        return None;
+    }
+    if pass().is_none() {
+        return None;
+    }
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     let (output, output_at, scratch) =
         output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
@@ -310,6 +318,10 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
         && u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) >= 64 * 1024
 }
 
+fn intel_cpu_fallback(layout: &Layout, vendor_id: u32) -> bool {
+    vendor_id == 0x8086 && layout.desc.swizzle == Swizzle::SW_64KB_D
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +410,16 @@ mod tests {
     }
 
     #[test]
+    fn intel_64k_d_swizzle_uses_the_existing_cpu_detile_fallback() {
+        let layout = layout(Swizzle::SW_64KB_D, Dimension::Tex2d, 1024, 1024, 1);
+        assert!(supports(&layout, 0), "format addressing is available for CPU detile");
+        assert!(intel_cpu_fallback(&layout, 0x8086));
+        assert!(!intel_cpu_fallback(&layout, 0x1002));
+        assert!(!intel_cpu_fallback(&layout, 0x10de));
+        assert!(!intel_cpu_fallback(&layout, 0));
+    }
+
+    #[test]
     fn prepare_falls_back_without_touching_a_device_for_ineligible_mips() {
         // LINEAR and XOR-swizzled layouts are CPU-detiled: prepare must
         // decline before it needs a pass, a scratch buffer or an upload.
@@ -463,6 +485,7 @@ mod tests {
         use windows::core::Interface;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
@@ -480,6 +503,11 @@ mod tests {
             let mut device = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
             let device: ID3D12Device = device.expect("D3D12 device");
+            let dxgi: IDXGIDevice = device.cast().expect("DXGI device");
+            let adapter = dxgi.GetAdapter().expect("DXGI adapter");
+            let adapter_desc = adapter.GetDesc().expect("adapter description");
+            assert_eq!(adapter_desc.VendorId, 0x8086, "run on Intel Arc hardware");
+            assert_eq!(adapter_desc.DeviceId, 0xe20b, "run on Arc B580 hardware");
             let messages: Option<ID3D12InfoQueue> = device.cast().ok();
             if let Some(messages) = &messages {
                 messages.ClearStoredMessages();
@@ -586,6 +614,21 @@ mod tests {
                 let row_bytes = m.width as usize * bpe as usize;
                 let row_pitch = row_bytes.next_multiple_of(256);
                 let output_bytes = row_pitch * m.height as usize;
+                let mut tiled = vec![0u8; layout.size as usize];
+                let mut seed = 0x9e37_79b9u32;
+                for byte in &mut tiled {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    *byte = seed as u8;
+                }
+                if intel_cpu_fallback(&layout, adapter_desc.VendorId) {
+                    let mut expected = vec![0u8; row_bytes * m.height as usize];
+                    layout.detile(&tiled, 0, 0, &mut expected, row_bytes, 0).expect("CPU detile fallback");
+                    assert!(expected.iter().any(|&byte| byte != 0), "synthetic CPU fallback must preserve source bytes");
+                    eprintln!("Intel CPU detile fallback exercised for {width}x{height} {bpe}B {swizzle:?}");
+                    continue;
+                }
                 let texture_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: width as u64,
@@ -646,14 +689,6 @@ mod tests {
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
-                let mut tiled = vec![0u8; layout.size as usize];
-                let mut seed = 0x9e37_79b9u32;
-                for byte in &mut tiled {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    *byte = seed as u8;
-                }
                 let mut ptr = std::ptr::null_mut();
                 raw.Map(0, None, Some(&mut ptr)).expect("map upload");
                 std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());

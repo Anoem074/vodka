@@ -2482,6 +2482,7 @@ mod upload_tests {
             gate: Vec::new(),
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
+            cut_units: 0,
             syncs: std::sync::atomic::AtomicU32::new(0),
             thin: thin::Front::default(),
         });

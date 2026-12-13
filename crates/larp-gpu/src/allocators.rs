@@ -139,7 +139,17 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{create, drain_preserving_capacity, per_list, per_list_for, DIRECT};
+
+    #[test]
+    fn per_list_allocator_policy_is_intel_only_by_default_and_overridable() {
+        assert!(per_list_for(0x8086, None));
+        assert!(!per_list_for(0x1002, None));
+        assert!(!per_list_for(0x10de, None));
+        assert!(!per_list_for(0x8086, Some("off")));
+        assert!(per_list_for(0x10de, Some("yes")));
+        assert!(per_list_for(0x8086, Some("unrecognized")));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -155,6 +165,136 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    #[ignore = "requires an Intel Arc D3D12 device; exercises per-list allocator leases with real GPU copies"]
+    fn arc_per_list_allocator_flight_lifetime_copies_match_cpu_reference() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        const COPIES: usize = 256;
+        const COPY_BYTES: usize = 256;
+        const BATCH: usize = 16;
+        let host = crate::host::host().expect("host D3D12 device");
+        assert_eq!(crate::host::host_vendor_id(), 0x8086, "run only on Intel Arc");
+        assert!(per_list(), "Intel Arc must select per-list allocator mode");
+        let device = &host.device;
+        let total_bytes = (COPIES * COPY_BYTES) as u64;
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let make_buffer = |heap_type, state| -> ID3D12Resource {
+            let properties = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let mut resource = None;
+            // SAFETY: the buffer descriptions, heap properties, and output slot are valid.
+            unsafe {
+                device.CreateCommittedResource(
+                    &properties,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc,
+                    state,
+                    None,
+                    &mut resource,
+                )
+            }
+            .expect("create synthetic buffer");
+            resource.expect("created synthetic buffer")
+        };
+        let upload = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let output = make_buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        let readback = make_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let expected: Vec<u8> = (0..total_bytes as usize)
+            .map(|index| (index.wrapping_mul(37).wrapping_add(index >> 3) & 0xff) as u8)
+            .collect();
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: upload memory is mapped for writes and the complete buffer range is valid.
+        unsafe {
+            upload.Map(0, None, Some(&mut mapped)).expect("map upload");
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), mapped.cast::<u8>(), expected.len());
+            upload.Unmap(0, None);
+        }
+        // SAFETY: this is a valid direct queue description on the live host device.
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }) }
+            .expect("create copy queue");
+        // SAFETY: creating a fence is valid for the live host device.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("create fence");
+        // SAFETY: a private auto-reset event is used only by this test thread.
+        let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.expect("create fence event");
+        let mut next_fence = 0u64;
+        let wait_for_gpu = |value: u64| {
+            // SAFETY: queue, fence, and event remain live and the fence value increases monotonically.
+            unsafe { queue.Signal(&fence, value) }.expect("signal fence");
+            // SAFETY: the event is a valid wait target owned by this test.
+            unsafe { fence.SetEventOnCompletion(value, event) }.expect("set fence event");
+            // SAFETY: waiting on the event is valid; the preceding signal guarantees completion.
+            assert_eq!(unsafe { WaitForSingleObject(event, INFINITE) }.0, 0, "wait for D3D12 fence");
+        };
+
+        for batch_start in (0..COPIES).step_by(BATCH) {
+            let mut lists = Vec::with_capacity(BATCH);
+            let mut leases = Vec::with_capacity(BATCH);
+            let mut native = Vec::with_capacity(BATCH);
+            for index in batch_start..batch_start + BATCH {
+                let (lease, list) = create(DIRECT, device).expect("create leased command list");
+                let offset = (index * COPY_BYTES) as u64;
+                // SAFETY: source and destination ranges lie within the live synthetic buffers.
+                unsafe { list.CopyBufferRegion(&output, offset, &upload, offset, COPY_BYTES as u64) };
+                unsafe { list.Close() }.expect("close command list");
+                lease.closed();
+                native.push(Some(list.cast().expect("command list interface")));
+                lists.push(list);
+                leases.push(lease);
+            }
+            // SAFETY: each list is closed and is kept alive with its allocator lease until fence completion.
+            unsafe { queue.ExecuteCommandLists(&native) };
+            next_fence += 1;
+            wait_for_gpu(next_fence);
+            drop((native, lists, leases));
+        }
+
+        let (lease, list) = create(DIRECT, device).expect("create readback list");
+        // SAFETY: the output buffer is live and the transition follows all completed copy batches.
+        unsafe { list.ResourceBarrier(&[crate::host::transition(
+            &output,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]) };
+        // SAFETY: both full-buffer copy ranges are valid; the output is COPY_SOURCE and readback COPY_DEST.
+        unsafe { list.CopyBufferRegion(&readback, 0, &output, 0, total_bytes) };
+        unsafe { list.Close() }.expect("close readback list");
+        lease.closed();
+        let native = [Some(list.cast().expect("command list interface"))];
+        // SAFETY: the list is closed and its lease remains live through the following fence.
+        unsafe { queue.ExecuteCommandLists(&native) };
+        next_fence += 1;
+        wait_for_gpu(next_fence);
+
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the fence has completed and the complete readback range is mapped for reading.
+        unsafe {
+            readback.Map(0, None, Some(&mut mapped)).expect("map readback");
+            let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+            assert_eq!(actual, expected.as_slice(), "D3D12 copy workload differs from CPU reference");
+            readback.Unmap(0, None);
+        }
+        drop(lease);
+        drop(native);
+        // SAFETY: all fence waits have completed and the event is no longer in use.
+        let _ = unsafe { CloseHandle(event) };
     }
 }
 
@@ -181,6 +321,29 @@ impl Drop for Taken {
     }
 }
 
+/// Intel Arc drivers have had failures with command allocators shared across
+/// many host command lists. Keep the existing per-thread allocator policy on
+/// other vendors; the setting is overridable for controlled validation.
+fn per_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let configured = std::env::var("LARP_ALLOCATOR_PER_LIST").ok();
+        let on = per_list_for(crate::host::host_vendor_id(), configured.as_deref());
+        if on {
+            tracing::info!("command allocators: one allocator lease per host list (LARP_ALLOCATOR_PER_LIST)");
+        }
+        on
+    })
+}
+
+fn per_list_for(vendor_id: u32, configured: Option<&str>) -> bool {
+    match configured.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => vendor_id == 0x8086,
+    }
+}
+
 thread_local! {
     static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
@@ -193,7 +356,12 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
+    let pooled = if per_list() {
+        let pooled = take(kind, false)?;
+        assert!(claim(&pooled, frame), "fresh per-list allocator was already recording");
+        pooled
+    } else {
+        TAKEN
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
@@ -216,7 +384,8 @@ fn open_with<T>(
             let p = take(kind, false)?;
             claim(&p, frame);
             Ok(p)
-        })?;
+        })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
