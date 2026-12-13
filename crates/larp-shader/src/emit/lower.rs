@@ -17455,7 +17455,26 @@ mod int_image_load_tests {
         unsafe {
             queue.Signal(&fence, 1).expect("signal fence");
         }
-        while unsafe { fence.GetCompletedValue() } < 1 {
+        // A broken command stream or a removed device must fail this test,
+        // not leave `cargo test` spinning forever. D3D12 returns u64::MAX
+        // from GetCompletedValue after device removal.
+        let fence_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let completed = unsafe { fence.GetCompletedValue() };
+            assert_ne!(
+                completed,
+                u64::MAX,
+                "device removed before synthetic dispatch completed: {:?}",
+                unsafe { device.GetDeviceRemovedReason() }
+            );
+            if completed >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < fence_deadline,
+                "timed out waiting for synthetic dispatch; device removal reason: {:?}",
+                unsafe { device.GetDeviceRemovedReason() }
+            );
             std::thread::yield_now();
         }
         let frequency = unsafe { queue.GetTimestampFrequency() }.expect("GPU timestamp frequency");

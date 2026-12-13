@@ -4337,6 +4337,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Intel hardware; probes the driver shader-visible descriptor limit"]
+    fn intel_view_heap_capacity_probe() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let adapter = unsafe {
+            windows::Win32::Graphics::Dxgi::CreateDXGIFactory2::<
+                windows::Win32::Graphics::Dxgi::IDXGIFactory4,
+            >(windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0))
+            .expect("DXGI factory")
+            .EnumAdapterByLuid::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(
+                host.device.GetAdapterLuid(),
+            )
+            .expect("device adapter")
+        };
+        let adapter_desc = unsafe { adapter.GetDesc1().expect("adapter description") };
+        if adapter_desc.VendorId != 0x8086 {
+            eprintln!(
+                "non-Intel adapter {:04x}:{:04x}; Intel heap-capacity probe skipped",
+                adapter_desc.VendorId, adapter_desc.DeviceId
+            );
+            return;
+        }
+
+        // The current fallback heap is 1,000,000 descriptors. A 1,245,184
+        // title view request needs 1,638,402 total descriptors once the null,
+        // single and staged-view regions are included. Probe the intermediate
+        // capacity explicitly; the runtime only tries 1M and 2M today.
+        for count in [1_000_000, 1_245_184, 1_638_402, 1_750_000, 2_097_152] {
+            let result = unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(
+                    &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    },
+                )
+            };
+            match result {
+                Ok(heap) => {
+                    eprintln!(
+                        "Intel descriptor-heap capacity probe: adapter={:04x}:{:04x} count={count} result=supported",
+                        adapter_desc.VendorId, adapter_desc.DeviceId
+                    );
+                    drop(heap);
+                }
+                Err(error) => eprintln!(
+                    "Intel descriptor-heap capacity probe: adapter={:04x}:{:04x} count={count} result=rejected error={error}",
+                    adapter_desc.VendorId, adapter_desc.DeviceId
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_slots_single_and_runs_across_words() {
         let mut s = DynamicSlots::new(130, 2);
         // Fixed slots 0..2 are reserved; first allocation starts at 2.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Record the B580's actual 1,000,000-entry shader-visible descriptor heap ceiling and retain the existing null-slot clamp after probing larger capacities; add a hardware probe for 1,000,000 through 2,097,152 entries.
+- Bound the synthetic translated-shader GPU fence wait and report the device removal reason on a failed or stalled dispatch. The supplied 0x887A0006 log has no DRED data, so its root cause remains open; see the device-hung investigation in `INTEL_ARC_B580_PLAN.md`.
+- Run five physical B580 synthetic wave/D3D12 microbenchmark repetitions and record correctness and timings as synthetic API/compute results, not gameplay FPS.
 - Diagnose DXGI device-removed/hung/reset failures separately from explicit out-of-VRAM errors. The launcher no longer presents lowering texture quality or other VRAM reductions as the diagnosis for a generic driver/device reset.
 - Dispatch a locally generated DXBC/XDAT arithmetic-and-branch shader on the physical Arc B580 along both branch paths, read back both UAV results, compare bit-exactly with the CPU reference, and record a D3D12 GPU timestamp. This is a two-dispatch synthetic correctness probe, not a game-performance result.
 - Log swap-chain output dimensions on creation and capture observed output/upscaler input dimensions in benchmark summaries. Title-owned TAAU input resolution is explicitly reported as unavailable when VODKA has no upscaler dispatch to observe.
