@@ -442,6 +442,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The host list's mesh-rest transition count seen by this state.
+    host_rests: u64,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2999,6 +3001,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_rests,
             host_roots,
             sent: _,
             host_heaps,
@@ -3075,6 +3078,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_rests = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
@@ -4050,6 +4054,17 @@ impl State {
         }
     }
 
+    /// Invalidates cached pipeline and root state after the Intel rest PSO
+    /// replaced a mesh PSO on this list.
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests != rests {
+            self.host_rests = rests;
+            self.host_pipeline = 0;
+            self.host_roots[0] = 0;
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -4059,6 +4074,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        self.rested(list);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -4079,6 +4095,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        if !p.mesh || self.host_heaps != self.heaps {
+            list.leave_mesh();
+        }
+        self.rested(list);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4152,6 +4172,9 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
@@ -5958,7 +5981,7 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
-            list.note_gpu_work();
+            list.note_mesh_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
@@ -8159,7 +8182,11 @@ impl State {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
-        list.note_gpu_work();
+        if exec_kind == MESH {
+            list.note_mesh_gpu_work();
+        } else {
+            list.note_gpu_work();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

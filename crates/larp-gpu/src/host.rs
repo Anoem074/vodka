@@ -2077,7 +2077,7 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
 
 /// Select and validate the user's Arc B580 for an explicit hardware acceptance test.
 #[cfg(all(test, windows))]
-fn intel_battlemage_test_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) fn intel_battlemage_test_device() -> windows::core::Result<ID3D12Device> {
     // SAFETY: DXGI owns the enumerated adapters; each feature query writes its matching structure.
     unsafe {
         let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -2517,6 +2517,11 @@ pub(crate) struct HostList {
     /// (larp #5507).
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// A mesh pipeline is bound on this list (`mesh_rest`); Arc must leave a
+    /// normal graphics pipeline bound before recording non-mesh commands.
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// Number of rest-pipeline transitions since the list was opened.
+    mesh_rests: std::sync::atomic::AtomicU64,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -7673,6 +7678,8 @@ impl Host {
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_rests: std::sync::atomic::AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -12142,6 +12149,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12260,6 +12268,8 @@ impl HostList {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.mesh_rests.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
@@ -12343,6 +12353,7 @@ impl HostList {
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.leave_mesh();
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
@@ -12353,6 +12364,36 @@ impl HostList {
     /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
+    }
+
+    /// Records a mesh dispatch without ending the pipeline binding it needs.
+    pub(crate) fn note_mesh_gpu_work(&self) {
+        let work = self.gpu_work.load(Ordering::Relaxed);
+        let next = work_after_command(work, || false);
+        if next != work {
+            self.gpu_work.store(next, Ordering::Relaxed);
+        }
+    }
+
+    /// A mesh pipeline was bound on this list.
+    pub(crate) fn mesh_bound(&self) {
+        self.mesh_bound.store(crate::mesh_rest::enabled(), Ordering::Relaxed);
+    }
+
+    /// Replaces a bound mesh pipeline with a no-op vertex pipeline before
+    /// non-mesh commands.
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed) {
+            return;
+        }
+        if crate::mesh_rest::record(&self.list) {
+            self.mesh_bound.store(false, Ordering::Relaxed);
+            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn rests(&self) -> u64 {
+        self.mesh_rests.load(Ordering::Relaxed)
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
@@ -12733,6 +12774,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);

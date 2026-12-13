@@ -484,8 +484,6 @@ mod tests {
     fn gpu_matches_cpu_detile_byte_for_byte() {
         use windows::core::Interface;
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
@@ -500,14 +498,7 @@ mod tests {
                     debug.EnableDebugLayer();
                 }
             }
-            let mut device = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
-            let device: ID3D12Device = device.expect("D3D12 device");
-            let dxgi: IDXGIDevice = device.cast().expect("DXGI device");
-            let adapter = dxgi.GetAdapter().expect("DXGI adapter");
-            let adapter_desc = adapter.GetDesc().expect("adapter description");
-            assert_eq!(adapter_desc.VendorId, 0x8086, "run on Intel Arc hardware");
-            assert_eq!(adapter_desc.DeviceId, 0xe20b, "run on Arc B580 hardware");
+            let device = crate::host::intel_battlemage_test_device().expect("Arc B580 D3D12 device");
             let messages: Option<ID3D12InfoQueue> = device.cast().ok();
             if let Some(messages) = &messages {
                 messages.ClearStoredMessages();
@@ -622,7 +613,7 @@ mod tests {
                     seed ^= seed << 5;
                     *byte = seed as u8;
                 }
-                if intel_cpu_fallback(&layout, adapter_desc.VendorId) {
+                if intel_cpu_fallback(&layout, 0x8086) {
                     let mut expected = vec![0u8; row_bytes * m.height as usize];
                     layout.detile(&tiled, 0, 0, &mut expected, row_bytes, 0).expect("CPU detile fallback");
                     assert!(expected.iter().any(|&byte| byte != 0), "synthetic CPU fallback must preserve source bytes");
