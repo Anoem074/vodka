@@ -548,7 +548,18 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 /// Whether Ray Reconstruction or frame generation is on, so takes card
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    upscaler_memory_needed(
+        crate::rr::ready(),
+        crate::dlssfg::generated_each() > 0,
+        crate::xefg::presents(),
+    )
+}
+
+/// Whether optional card-memory copies should leave room for an upscaler or
+/// frame generator's allocations. XeSS FG owns a separate swap chain, so it
+/// does not contribute to `dlssfg::generated_each()`.
+fn upscaler_memory_needed(ray_reconstruction: bool, generated_frames: bool, xess_frame_generation: bool) -> bool {
+    ray_reconstruction || generated_frames || xess_frame_generation
 }
 
 fn placement_room() -> u64 {
@@ -697,6 +708,21 @@ mod tests {
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
         assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+    }
+
+    #[test]
+    fn xess_frame_generation_uses_the_existing_upscaler_memory_allowance() {
+        assert!(!upscaler_memory_needed(false, false, false));
+        assert!(upscaler_memory_needed(true, false, false));
+        assert!(upscaler_memory_needed(false, true, false));
+        assert!(upscaler_memory_needed(false, false, true));
+
+        let budget = EIGHT_GB_BUDGET;
+        assert_eq!(
+            placement_cap(budget, upscaler_memory_needed(false, false, true)),
+            placement_cap(budget, true),
+            "XeSS FG leaves the same headroom as the other generators"
+        );
     }
 
     #[test]

@@ -1272,5 +1272,6 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "This XeSS runtime supports up to {0}×.": "이 XeSS 런타임은 최대 {0}×까지 지원합니다."
 } satisfies Record<string, string>

@@ -471,15 +471,21 @@ mod tests {
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
-            let mut debug = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
-            debug.EnableDebugLayer();
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok() {
+                if let Some(debug) = debug {
+                    debug.EnableDebugLayer();
+                }
+            }
             let mut device = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
             let device: ID3D12Device = device.expect("D3D12 device");
-            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
-            messages.ClearStoredMessages();
+            let messages: Option<ID3D12InfoQueue> = device.cast().ok();
+            if let Some(messages) = &messages {
+                messages.ClearStoredMessages();
+            } else {
+                eprintln!("D3D12 debug layer unavailable; running CPU/GPU output comparison without debug message validation");
+            }
             let pass = make_pass_for(&device).expect("detile shader");
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -712,30 +718,32 @@ mod tests {
                     );
                 }
                 readback.Unmap(0, None);
-                let mut errors = Vec::new();
-                for i in 0..messages.GetNumStoredMessages() {
-                    let mut size = 0;
-                    if messages.GetMessage(i, None, &mut size).is_err() || size == 0 {
-                        continue;
+                if let Some(messages) = &messages {
+                    let mut errors = Vec::new();
+                    for i in 0..messages.GetNumStoredMessages() {
+                        let mut size = 0;
+                        if messages.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                            continue;
+                        }
+                        let mut storage = vec![0u64; size.div_ceil(8)];
+                        let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if messages.GetMessage(i, Some(message), &mut size).is_ok()
+                            && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                        {
+                            let text = std::slice::from_raw_parts(
+                                (*message).pDescription,
+                                (*message).DescriptionByteLength,
+                            );
+                            errors.push(String::from_utf8_lossy(text).into_owned());
+                        }
                     }
-                    let mut storage = vec![0u64; size.div_ceil(8)];
-                    let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                    if messages.GetMessage(i, Some(message), &mut size).is_ok()
-                        && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
-                    {
-                        let text = std::slice::from_raw_parts(
-                            (*message).pDescription,
-                            (*message).DescriptionByteLength,
-                        );
-                        errors.push(String::from_utf8_lossy(text).into_owned());
-                    }
+                    assert!(
+                        errors.is_empty(),
+                        "D3D12 debug errors for {width}x{height} {bpe}B {:?}: {errors:?}",
+                        swizzle
+                    );
+                    messages.ClearStoredMessages();
                 }
-                assert!(
-                    errors.is_empty(),
-                    "D3D12 debug errors for {width}x{height} {bpe}B {:?}: {errors:?}",
-                    swizzle
-                );
-                messages.ClearStoredMessages();
             }
         }
     }

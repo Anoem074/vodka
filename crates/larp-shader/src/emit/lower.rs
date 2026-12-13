@@ -17012,6 +17012,200 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// A zlib stream made of stored DEFLATE blocks; this keeps the fixture
+    /// independent of external shader assets and compression APIs.
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for (index, chunk) in data.chunks(65_535).enumerate() {
+            let final_block = index + 1 == data.len().div_ceil(65_535);
+            out.push(u8::from(final_block));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    /// Wraps a synthetic compute program in the same DXBC/DXIL/XDAT/XBCH/FSSM
+    /// path the production translator parses. All instructions and data are
+    /// generated locally by `image_program`; no game assets are involved.
+    fn synthetic_container(native: &NativeProgram) -> Vec<u8> {
+        let code_at = 0xf0usize;
+        let layout_at = code_at + native.code.len();
+        let used_at = layout_at + native.layout.len() * 20;
+        let mut payload = vec![0; used_at + native.used.len() * 20];
+        put_u64(&mut payload, 0, 6);
+        for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            put_u64(&mut payload, at, 0xdead_beef_dead_beef);
+        }
+        let record = 0x68;
+        put_u64(&mut payload, 0x60, record as u64);
+        put_u64(&mut payload, record, code_at as u64);
+        put_u64(&mut payload, record + 8, native.code.len() as u64);
+        put_u32(&mut payload, record + 0x14, 1 << 5); // wave32
+        put_u64(&mut payload, record + 0x28, layout_at as u64);
+        put_u64(&mut payload, record + 0x30, used_at as u64);
+        put_u32(&mut payload, record + 0x38, native.layout.len() as u32);
+        put_u32(&mut payload, record + 0x3c, native.used.len() as u32);
+        put_u32(&mut payload, record + 0x50, u32::from(native.vgprs));
+        let stage = record + 0x54;
+        if let crate::native::StageIo::Cs(io) = &native.io {
+            put_u32(&mut payload, stage + 0x24, io.rsrc2);
+            for (i, threads) in io.threads.iter().enumerate() {
+                put_u32(&mut payload, stage + 0x28 + i * 4, *threads);
+            }
+        } else {
+            panic!("expected a synthetic compute program");
+        }
+        payload[code_at..code_at + native.code.len()].copy_from_slice(&native.code);
+        for (i, param) in native.layout.iter().enumerate() {
+            let at = layout_at + i * 20;
+            let root = match param.root {
+                RootType::Constants => 0,
+                RootType::Descriptor => 1,
+                RootType::Table => 3,
+                RootType::ImmediateSampler => 4,
+                RootType::ResourceHeap => 5,
+                RootType::SamplerHeap => 6,
+                RootType::Other(raw) => raw,
+            };
+            put_u32(&mut payload, at, root);
+            put_u32(&mut payload, at + 4, param.table_offset_dwords);
+            put_u32(&mut payload, at + 8, param.sgprs);
+            put_u32(&mut payload, at + 12, param.base_register);
+            payload[at + 16] = param.user_data;
+            payload[at + 17] = param.slot;
+        }
+        for (i, resource) in native.used.iter().enumerate() {
+            let at = used_at + i * 20;
+            payload[at] = match resource.kind {
+                ResourceType::Srv => 0,
+                ResourceType::Sampler => 1,
+                ResourceType::Cbv => 2,
+                ResourceType::Uav => 3,
+                ResourceType::Other(raw) => raw,
+            };
+            payload[at + 1] = match resource.root {
+                RootType::Constants => 0,
+                RootType::Descriptor => 1,
+                RootType::Table => 3,
+                RootType::ImmediateSampler => 4,
+                RootType::ResourceHeap => 5,
+                RootType::SamplerHeap => 6,
+                RootType::Other(raw) => raw as u8,
+            };
+            put_u32(&mut payload, at + 4, resource.table_offset_dwords);
+            put_u32(&mut payload, at + 8, resource.lower_bound);
+            put_u32(&mut payload, at + 12, resource.stride);
+            payload[at + 16] = resource.dwords;
+            payload[at + 17] = resource.user_data;
+            payload[at + 18] = resource.slot;
+        }
+
+        let mut fssm = vec![0; 16 + payload.len()];
+        fssm[..4].copy_from_slice(b"FSSM");
+        put_u32(&mut fssm, 4, 0x101);
+        put_u64(&mut fssm, 8, payload.len() as u64);
+        fssm[16..].copy_from_slice(&payload);
+        let compressed = zlib_stored(&fssm);
+        let mut xbch = vec![0; 24 + compressed.len()];
+        xbch[..4].copy_from_slice(b"XBCH");
+        put_u32(&mut xbch, 4, 3);
+        put_u64(&mut xbch, 8, compressed.len() as u64);
+        put_u64(&mut xbch, 16, fssm.len() as u64);
+        xbch[24..].copy_from_slice(&compressed);
+
+        let blob_at = 0x30usize;
+        let mut dxil = vec![0; blob_at + xbch.len()];
+        dxil[0x18..0x1c].copy_from_slice(b"XDAT");
+        put_u32(&mut dxil, 0x1c, 1);
+        put_u32(&mut dxil, 0x24, 0x0d);
+        put_u32(&mut dxil, 0x28, blob_at as u32);
+        put_u32(&mut dxil, 0x2c, xbch.len() as u32);
+        dxil[blob_at..].copy_from_slice(&xbch);
+
+        let part_at = 0x24usize;
+        let mut container = vec![0; part_at + 8 + dxil.len()];
+        container[..4].copy_from_slice(b"DXBC");
+        let container_len = container.len() as u32;
+        put_u32(&mut container, 0x18, container_len);
+        put_u32(&mut container, 0x1c, 1);
+        put_u32(&mut container, 0x20, part_at as u32);
+        container[part_at..part_at + 4].copy_from_slice(b"DXIL");
+        put_u32(&mut container, part_at + 4, dxil.len() as u32);
+        container[part_at + 8..].copy_from_slice(&dxil);
+        container
+    }
+
+    #[test]
+    fn synthetic_xdat_compute_shader_runs_through_public_translation_pipeline() {
+        let native = image_program(&[]);
+        let container = synthetic_container(&native);
+        let first = crate::emit::translate(&container).expect("translate complete synthetic DXBC");
+        let second = crate::emit::translate(&container).expect("repeat synthetic translation");
+        assert_eq!(first.stage, HwStage::Cs);
+        assert!(first.dxil.windows(4).any(|magic| magic == b"BC\xc0\xde"));
+        assert_eq!(first.dxil, second.dxil, "translation output must be deterministic");
+    }
+
+    #[test]
+    #[cfg(feature = "host")]
+    fn synthetic_xdat_shader_creates_a_host_d3d12_pipeline() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+
+        let native = image_program(&[]);
+        let container = synthetic_container(&native);
+        let start = std::time::Instant::now();
+        let shader = crate::emit::translate(&container).expect("translate complete synthetic DXBC");
+        let translated = start.elapsed();
+        let host = crate::emit::host::Host::new().expect("hardware D3D12 host");
+        // SAFETY: the factory enumerates the adapter backing this live device.
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .expect("DXGI factory")
+                .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                .expect("D3D12 device adapter")
+        };
+        // SAFETY: DXGI returns a valid description for this adapter.
+        let desc = unsafe { adapter.GetDesc1().expect("adapter description") };
+        eprintln!("translator PSO adapter: {:#06x}:{:#06x}", desc.VendorId, desc.DeviceId);
+        assert_eq!((desc.VendorId, desc.DeviceId), (0x8086, 0xe20b), "expected Intel Arc B580");
+        let first = std::time::Instant::now();
+        let (_, first_pso) = host.compute_pipeline(&shader).expect("create synthetic DXIL PSO");
+        let first_pso_time = first.elapsed();
+        let warm = std::time::Instant::now();
+        let (_, warm_pso) = host.compute_pipeline(&shader).expect("recreate synthetic DXIL PSO");
+        let warm_pso_time = warm.elapsed();
+        assert!(!shader.dxil.is_empty());
+        assert!(!first_pso.as_raw().is_null());
+        assert!(!warm_pso.as_raw().is_null());
+        eprintln!(
+            "synthetic full-path shader: translated_dxil={} bytes, translation={:.3} ms, first_pso={:.3} ms, repeated_pso={:.3} ms; no dispatch or FPS inferred",
+            shader.dxil.len(),
+            translated.as_secs_f64() * 1_000.0,
+            first_pso_time.as_secs_f64() * 1_000.0,
+            warm_pso_time.as_secs_f64() * 1_000.0,
+        );
+    }
 }
 
 #[cfg(test)]

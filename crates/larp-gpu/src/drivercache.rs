@@ -25,9 +25,18 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
+/// This scanner only recognizes NVIDIA DXCache mappings. Other adapter
+/// vendors cannot benefit from its periodic process address-space walk.
+fn should_scan(vendor_id: u32) -> bool {
+    vendor_id == 0x10de
+}
+
 /// Called from periodic host maintenance. Scans and trims on its own worker.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
+    if !should_scan(crate::host::host_vendor_id()) {
+        return;
+    }
     STARTED.call_once(|| {
         let Some((every, trim)) = switch() else {
             return;
@@ -576,5 +585,13 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn driver_cache_walker_only_runs_for_nvidia_hosts() {
+        assert!(should_scan(0x10de));
+        assert!(!should_scan(0x8086), "Intel Arc has no NVIDIA DXCache mappings to trim");
+        assert!(!should_scan(0x1002));
+        assert!(!should_scan(0), "no host means no device cache scan");
     }
 }

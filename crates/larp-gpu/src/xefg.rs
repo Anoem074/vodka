@@ -121,6 +121,7 @@ const _: () = {
 
 struct Api {
     create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
     set_logging: unsafe extern "C" fn(Handle, u32, LogFn, *mut c_void) -> i32,
     set_latency: unsafe extern "C" fn(Handle, Handle) -> i32,
     init_from_desc: unsafe extern "C" fn(Handle, HWND, *const DXGI_SWAP_CHAIN_DESC1, *const c_void, *mut c_void, *mut c_void, *const InitParams) -> i32,
@@ -133,6 +134,7 @@ struct Api {
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
@@ -241,6 +243,7 @@ fn load() -> Result<Api, String> {
     }
     Ok(Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
         set_logging: f!(fg, c"xefgSwapChainSetLoggingCallback"),
         set_latency: f!(fg, c"xefgSwapChainSetLatencyReduction"),
         init_from_desc: f!(fg, c"xefgSwapChainD3D12InitFromSwapChainDesc"),
@@ -253,10 +256,21 @@ fn load() -> Result<Api, String> {
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
     })
+}
+
+/// Select a supported frame multiplier. A zero SDK limit means generation is unavailable; do not
+/// turn it into a one-frame request, which the SDK rejects as an invalid argument.
+fn interpolation_count(requested_multiplier: u32, max_interpolated: u32) -> Option<(u32, u32)> {
+    if max_interpolated == 0 || !(2..=4).contains(&requested_multiplier) {
+        return None;
+    }
+    let interpolated = (requested_multiplier - 1).min(max_interpolated);
+    Some((interpolated, interpolated + 1))
 }
 
 fn api() -> Option<&'static Api> {
@@ -395,11 +409,16 @@ pub(crate) fn swap_chain(
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+    if unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) } != SUCCESS {
+        tracing::warn!("XeSS frame generation: XeLL low latency mode could not be enabled; presenting without frame generation");
+        unsafe { (api.xell_destroy)(xell) };
+        return None;
+    }
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+        unsafe { (api.xell_destroy)(xell) };
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
@@ -422,20 +441,33 @@ pub(crate) fn swap_chain(
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
         (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
-        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+        let code = (api.set_latency)(fg, xell);
+        if code != SUCCESS { code } else { (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params) }
     };
-    if code != SUCCESS || chain.is_null() {
+    if code != SUCCESS {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
         return None;
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
-    unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let properties_code = unsafe { (api.properties)(fg, &mut props) };
+    if properties_code != SUCCESS {
+        tracing::warn!(code = properties_code, "XeSS frame generation: capability query failed; presenting without frame generation");
+        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        return None;
+    }
+    tracing::info!(
+        max_supported_interpolations = props.max_supported_interpolations,
+        max_supported_multiplier = props.max_supported_interpolations.saturating_add(1),
+        "XeSS frame generation: runtime capabilities"
+    );
+    let Some((interpolated, actual)) = interpolation_count(asked(), props.max_supported_interpolations) else {
+        tracing::warn!("XeSS frame generation: runtime reports no supported generated frames; presenting without frame generation");
+        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        return None;
+    };
     let most = props.max_supported_interpolations.saturating_add(1);
-    let actual = interpolated.saturating_add(1);
     if asked() > most {
         CAPPED_TO.store(actual, Relaxed);
         tracing::warn!(
@@ -450,12 +482,25 @@ pub(crate) fn swap_chain(
         CAPPED_TO.store(0, Relaxed);
     }
     // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    let set_code = unsafe { (api.set_interpolated)(fg, interpolated) };
+    if set_code != SUCCESS {
+        tracing::warn!(code = set_code, interpolated, "XeSS frame generation: runtime rejected generated-frame count; presenting without frame generation");
+        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        return None;
+    }
+    // SAFETY: a live context and room for the returned swap chain pointer.
+    let chain_code = unsafe { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) };
+    if chain_code != SUCCESS || chain.is_null() {
+        tracing::warn!(code = chain_code, "XeSS frame generation: proxy swap chain could not be retrieved; presenting without it");
+        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        return None;
+    }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
         Err(e) => {
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+            unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
             return None;
         }
     };
@@ -643,5 +688,23 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interpolation_count;
+
+    #[test]
+    fn xe_ss_fg_respects_runtime_interpolation_limit() {
+        assert_eq!(interpolation_count(2, 1), Some((1, 2)));
+        assert_eq!(interpolation_count(4, 1), Some((1, 2)));
+        assert_eq!(interpolation_count(4, 3), Some((3, 4)));
+    }
+
+    #[test]
+    fn xe_ss_fg_disables_safely_when_runtime_reports_no_generation() {
+        assert_eq!(interpolation_count(2, 0), None);
+        assert_eq!(interpolation_count(0, 3), None);
     }
 }

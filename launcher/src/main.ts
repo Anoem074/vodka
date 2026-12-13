@@ -1,7 +1,8 @@
-import { runtimePlan, vendor } from './runtimePlan'
+import { bestPerformanceSetup, runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
+import { parseXeSSMaxMultiplier } from './xessCapabilities'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -205,6 +206,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
+let xessMaxMultiplier: number | null = null
 
 /* ============================================================================
  * Utilities
@@ -276,12 +278,20 @@ function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
+  const runtimeLimit = gen === 'xess' ? xessMaxMultiplier : null
+  const maxMultiplier = fsrOnly2x || xessNonIntel
+    ? 2
+    : runtimeLimit
+  if (maxMultiplier == null) return segmentedTitleControls.frame_generation
+  const reason = runtimeLimit != null
+    ? t('This XeSS runtime supports up to {0}×.', runtimeLimit)
+    : fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
     : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
   return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+    /^[2-4]x$/.test(opt.value) && Number.parseInt(opt.value, 10) > maxMultiplier
+      ? { ...opt, disabled: true, title: reason }
+      : opt,
   )
 }
 
@@ -713,6 +723,7 @@ function scheduleColorSave(): void {
 
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
+  if (kind === 'play') xessMaxMultiplier = null
   if (kind === 'shaders') {
     shaderStats = new ShaderStats()
     shaderResult = undefined
@@ -721,6 +732,11 @@ function resetLiveMetrics(kind: ProcessKind): void {
 
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
+  const reportedXeSSLimit = parseXeSSMaxMultiplier(text)
+  if (reportedXeSSLimit != null && xessMaxMultiplier !== reportedXeSSLimit) {
+    xessMaxMultiplier = reportedXeSSLimit
+    if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+  }
   if (process?.active && process.kind === 'play' && updateFrameMetrics(telemetry, text)) {
     updateHeroLiveReadout()
     updateTopbarLiveChip()
@@ -3468,31 +3484,22 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
+  const setup = bestPerformanceSetup(vendor(hardware))
   if (nvidia) {
     config.launch.useMfgUnlocker = true
     void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'dlss'
     pendingSettingWrites.reflex = 'on'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'dlss'
     values.reflex = 'on'
-    void flushSettingWrites(t('DLSS Quality + DLSS FG 2× + Reflex'))
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'fsr'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'fsr'
-    void flushSettingWrites(t('FSR Quality + FSR FG 2×'))
   }
+  pendingSettingWrites.upscaler = setup.upscaler
+  pendingSettingWrites.upscaler_mode = setup.upscalerMode
+  pendingSettingWrites.frame_generation = setup.generation
+  pendingSettingWrites.frame_generator = setup.generator
+  values.upscaler = setup.upscaler
+  values.upscaler_mode = setup.upscalerMode
+  values.frame_generation = setup.generation
+  values.frame_generator = setup.generator
+  void flushSettingWrites(t(setup.notice))
   refreshSettingsViewPreservingFocus()
 }
 

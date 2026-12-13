@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
-import { runtimePlan, vendor } from '../src/runtimePlan.ts'
+import { bestPerformanceSetup, runtimePlan, vendor } from '../src/runtimePlan.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -72,6 +72,16 @@ test('only recommend packages needed by the selected GPU and features', () => {
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')
 })
+
+test('the Intel performance setup prioritizes rendered FPS and keeps other vendor paths', () => {
+  assert.deepEqual(bestPerformanceSetup('intel'), {
+    upscaler: 'xess', upscalerMode: 'performance', generation: 'default', generator: 'xess', notice: 'Intel XeSS Performance (Frame Generation Off)',
+  })
+  assert.equal(bestPerformanceSetup('nvidia').upscaler, 'dlss')
+  assert.equal(bestPerformanceSetup('amd').upscaler, 'fsr')
+  assert.equal(bestPerformanceSetup('unknown').upscaler, 'fsr')
+})
+
 test('an installed package with a mismatched hash still needs repair', () => {
   const altered = packages.map(p => ({ ...p, status: p.id === 'fsr' ? 'Installed' : p.id === 'mfg' ? 'Missing' : p.status }))
   const plan = runtimePlan(altered, { vendorId: 0x1002 }, settings)

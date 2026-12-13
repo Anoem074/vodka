@@ -1056,5 +1056,6 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "This XeSS runtime supports up to {0}×.": "يدعم وقت تشغيل XeSS هذا حتى {0}×."
 } satisfies Record<string, string>

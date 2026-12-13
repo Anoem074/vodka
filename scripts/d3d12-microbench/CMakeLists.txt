@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.24)
+project(vodka_d3d12_arc_microbench LANGUAGES CXX)
+add_executable(vodka_d3d12_arc_microbench ../d3d12_arc_microbench.cpp wave_bench.cpp)
+target_compile_features(vodka_d3d12_arc_microbench PRIVATE cxx_std_17)
+target_compile_definitions(vodka_d3d12_arc_microbench PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(vodka_d3d12_arc_microbench PRIVATE d3d12 dxgi)

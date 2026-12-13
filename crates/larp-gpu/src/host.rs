@@ -1829,6 +1829,12 @@ fn vkd3d_reports_faults() -> Option<String> {
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
+static HOST_VENDOR_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Selected adapter vendor, or zero before a D3D12 host is created.
+pub(crate) fn host_vendor_id() -> u32 {
+    HOST_VENDOR_ID.load(Ordering::Acquire)
+}
 
 /// Offline translation may apply replacements without ever creating a GPU.
 pub(crate) fn shadow_od() -> bool {
@@ -1953,8 +1959,10 @@ fn prefer_discrete<T>(usable: impl IntoIterator<Item = (T, bool)>) -> Option<T> 
 fn hybrid_adapter_selection_prefers_discrete_and_preserves_dxgi_order() {
     let amd_igpu = (0x1002, true);
     let nvidia = (0x10de, false);
+    let intel_arc = (0x8086, false);
     let radeon = (0x1002, false);
     assert_eq!(prefer_discrete([amd_igpu, nvidia]), Some(0x10de));
+    assert_eq!(prefer_discrete([amd_igpu, intel_arc]), Some(0x8086));
     assert_eq!(prefer_discrete([radeon, nvidia]), Some(0x1002));
     assert_eq!(prefer_discrete([nvidia, radeon]), Some(0x10de));
     assert_eq!(prefer_discrete([amd_igpu]), Some(0x1002));
@@ -2067,11 +2075,71 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
     ))
 }
 
+/// Select and validate the user's Arc B580 for an explicit hardware acceptance test.
+#[cfg(all(test, windows))]
+fn intel_battlemage_test_device() -> windows::core::Result<ID3D12Device> {
+    // SAFETY: DXGI owns the enumerated adapters; each feature query writes its matching structure.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        for index in 0.. {
+            let adapter = match factory.EnumAdapters1(index) {
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                result => result?,
+            };
+            let desc = adapter.GetDesc1()?;
+            if desc.VendorId != 0x8086 || desc.DeviceId != 0xe20b || !hardware_adapter(&desc)
+                || desc.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0
+            {
+                continue;
+            }
+            let (device, integrated) = checked_device(&adapter, desc.VendorId, HostUse::ShaderPreparation)?;
+            assert!(!integrated, "Arc B580 must be selected as a discrete adapter");
+            assert_eq!(device.GetAdapterLuid(), desc.AdapterLuid);
+
+            let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let mut wave = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+            device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut architecture).cast(), size_of_val(&architecture) as u32)?;
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut wave).cast(), size_of_val(&wave) as u32)?;
+            device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)?;
+            assert!(!architecture.UMA.as_bool());
+            assert!(wave.WaveOps.as_bool());
+            assert!(wave.WaveLaneCountMin > 0 && wave.WaveLaneCountMax >= wave.WaveLaneCountMin);
+            assert!(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0);
+
+            eprintln!(
+                "Arc B580 DXGI[{index}] {:04x}:{:04x}, dedicated={} MiB, SM={}.{}, wave lanes={}..{}, wave ops={}, enhanced barriers=passed",
+                desc.VendorId,
+                desc.DeviceId,
+                desc.DedicatedVideoMemory >> 20,
+                model.HighestShaderModel.0 >> 4,
+                model.HighestShaderModel.0 & 0xf,
+                wave.WaveLaneCountMin,
+                wave.WaveLaneCountMax,
+                wave.WaveOps.as_bool(),
+            );
+            return Ok(device);
+        }
+    }
+    Err(windows::core::Error::new(DXGI_ERROR_NOT_FOUND, "Arc B580 (8086:e20b) not found"))
+}
+
+#[cfg(all(test, windows))]
 #[test]
-fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
+#[ignore = "requires the Intel Arc B580 and its D3D12 driver"]
+fn intel_arc_battlemage_device_contract() -> windows::core::Result<()> {
+    let device = intel_battlemage_test_device()?;
+    assert!(!device.as_raw().is_null());
+    Ok(())
+}
+
+#[test]
+fn adapter_filter_rejects_software_and_accepts_intel_amd_and_nvidia_hardware() {
     let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..Default::default() };
     assert!(hardware_adapter(&desc));
     desc.VendorId = 0x10de;
+    assert!(hardware_adapter(&desc));
+    desc.VendorId = 0x8086;
     assert!(hardware_adapter(&desc));
     desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
     assert!(!hardware_adapter(&desc));
@@ -2141,6 +2209,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             }
         }
         let (device, selected, desc) = select_device(usage)?;
+        HOST_VENDOR_ID.store(desc.VendorId, Ordering::Release);
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
         let amd = desc.VendorId == 0x1002;
@@ -14927,6 +14996,12 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Optional per-present timings for reproducible gameplay captures.
+    /// This is opened only when `LARP_FRAME_CSV` is set; normal rendering
+    /// does no file I/O for this diagnostic.
+    frame_csv: Option<std::io::BufWriter<std::fs::File>>,
+    frame_csv_start: std::time::Instant,
+    frame_csv_rows: u32,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -14937,6 +15012,21 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let frame_csv = std::env::var_os("LARP_FRAME_CSV").and_then(|path| {
+            let result = (|| {
+                use std::io::Write;
+                let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+                writeln!(file, "elapsed_us,interval_us,rendered_fps")?;
+                Ok::<_, std::io::Error>(file)
+            })();
+            match result {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    tracing::warn!(%error, "frame CSV: could not create output; capture disabled");
+                    None
+                }
+            }
+        });
         Meter {
             since: now,
             frames: 0,
@@ -14946,6 +15036,9 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            frame_csv,
+            frame_csv_start: now,
+            frame_csv_rows: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -14969,14 +15062,15 @@ impl Meter {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                "rendered presents over {} frames: 1% low {:.1} FPS, 0.1% low {:.1} FPS; frame time shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, 99.9th {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {} us",
                 times.len(),
+                Self::low_percentile_fps(&times, 0.01),
+                Self::low_percentile_fps(&times, 0.001),
                 at(&times, 0.0),
                 at(&times, 0.5),
                 at(&times, 0.95),
                 at(&times, 0.99),
+                at(&times, 0.999),
                 at(&times, 1.0),
                 at(&steps, 0.5),
                 at(&steps, 0.95),
@@ -14986,6 +15080,19 @@ impl Meter {
         }
         times.clear();
         self.intervals = times;
+    }
+
+    /// Average FPS across the slowest `fraction` of rendered-present intervals. `times` is sorted
+    /// ascending, so its tail contains the longest frames. For tiny samples, the slowest one frame
+    /// is the smallest representable percentile sample.
+    fn low_percentile_fps(times: &[u32], fraction: f64) -> f64 {
+        if times.is_empty() || !(0.0..=1.0).contains(&fraction) || fraction == 0.0 {
+            return 0.0;
+        }
+        let count = ((times.len() as f64 * fraction).ceil() as usize).clamp(1, times.len());
+        let slow = &times[times.len() - count..];
+        let average_us = slow.iter().map(|&us| u64::from(us)).sum::<u64>() as f64 / count as f64;
+        if average_us > 0.0 { 1_000_000.0 / average_us } else { 0.0 }
     }
 
     /// Counts a presented frame.
@@ -15006,6 +15113,22 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            if let Some(csv) = self.frame_csv.as_mut() {
+                use std::io::Write;
+                let elapsed_us = now.duration_since(self.frame_csv_start).as_micros();
+                if let Err(error) = writeln!(csv, "{elapsed_us},{dt_us},{:.3}", if dt_us == 0 { 0.0 } else { 1_000_000.0 / f64::from(dt_us) }) {
+                    tracing::warn!(%error, "frame CSV: write failed; capture disabled");
+                    self.frame_csv = None;
+                } else {
+                    self.frame_csv_rows += 1;
+                    if self.frame_csv_rows % 120 == 0 {
+                        if let Err(error) = csv.flush() {
+                            tracing::warn!(%error, "frame CSV: flush failed; capture disabled");
+                            self.frame_csv = None;
+                        }
+                    }
+                }
+            }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -18324,5 +18447,20 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod present_percentile_tests {
+    use super::Meter;
+
+    #[test]
+    fn rendered_present_low_percentiles_average_the_slowest_intervals() {
+        let mut intervals = vec![10_000; 990];
+        intervals.extend([20_000; 10]);
+        intervals.sort_unstable();
+        assert_eq!(Meter::low_percentile_fps(&intervals, 0.01), 50.0);
+        assert_eq!(Meter::low_percentile_fps(&intervals, 0.001), 50.0);
+        assert_eq!(Meter::low_percentile_fps(&intervals, 0.0), 0.0);
     }
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Add a full synthetic DXBC/XDAT-to-DXIL translator fixture and an Intel Arc B580 D3D12 PSO acceptance test; timing output is explicitly marked as non-dispatch/non-FPS data.
+- Verify Resizable BAR enabled on the physical Arc B580, validate benchmark percentile and baseline-comparison calculations with deterministic frametime data, and build a detached clean upstream release baseline for later paired gameplay comparisons.
+- Add opt-in `LARP_FRAME_CSV` output with monotonic elapsed time, rendered-present interval, and per-interval rendered FPS; no file is opened unless explicitly requested. `scripts/game-benchmark.ps1` provides warmup, fixed-duration scene capture, raw sample CSV, lows, conservative hitch-based bottleneck indicators, baseline comparison, and full renderer logs for later gameplay runs.
+- Account for active XeSS Frame Generation when reserving low-budget VRAM headroom for optional card-memory copies.
+- Respect XeSS Frame Generation's reported interpolation limit, disable generation when the runtime reports no supported frames, and clean up XeLL/XeSS contexts when initialization fails.
+- Log XeSS Frame Generation's runtime-reported multiplier ceiling and have the launcher disable choices the loaded runtime does not support.
+- On Intel GPUs, the launcher's best-performance action now selects XeSS Performance with frame generation off to prioritize rendered FPS. NVIDIA keeps DLSS and AMD or unknown GPUs keep FSR.
+- Add a repeatable, synthetic B580 D3D12 microbench for command submission, RTV descriptor writes, resource barriers and default-to-readback copies.
+- Pin official XeSS 3.0.2 component hashes and validate each runtime component against its actual signing publisher, including XeLL's Microsoft WHCP signature.
+- Validate Intel's synthetic XeSS SR sample across all seven SDK quality modes and FG at 2x/3x/4x on a physical Arc B580. The Inspector confirmed live SR, FG, XeLL Low Latency and valid frame markers; it did not provide an XMX utilization counter or a game workload result.
+- Added Intel Arc adapter-selection and best-performance setup regression coverage. See [the Intel Arc Battlemage compatibility and performance initiative](INTEL_ARC_B580_PLAN.md) for audit findings and hardware validation still needed.
+- Log rendered-present 1% and 0.1% low estimates separately from generated-frame counts, alongside present-interval consistency statistics.
+- Permit the GPU detile reference test to compare CPU/GPU output when the optional Windows D3D12 debug layer is unavailable; debug-layer validation still runs when installed.
+- Skip the NVIDIA DXCache address-space scanner on Intel, AMD and no-device paths; its path matcher only recognizes NVIDIA DXCache files.
+- Add a B580 wave16/wave32 synthetic shader benchmark with DXIL compilation, D3D12 PSO timing, GPU timestamp timing, output checks against a CPU reference, and five-run raw JSON/text results.
+- Add a deterministic DXC throughput sweep for 4, 6, 8, 10, 12 and 16 workers using generated SM 6.6 shaders; report compiler version and distinguish process-cold from warm OS file-cache runs.
+- Raise the replacement-shader build's DXC worker ceiling from 4 to 16, still bounded by Cargo's `NUM_JOBS`; repeated compilation of the repository's full replacement-shader corpus on the Ryzen 7 5800X measured about 2.1x throughput at 16 workers versus 4, with 1.64 GiB peak aggregate DXC working set.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

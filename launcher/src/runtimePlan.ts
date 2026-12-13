@@ -13,6 +13,16 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+export function bestPerformanceSetup(target: ReturnType<typeof vendor>) {
+  if (target === 'nvidia') {
+    return { upscaler: 'dlss', upscalerMode: 'quality', generation: '2x', generator: 'dlss', notice: 'DLSS Quality + DLSS FG 2× + Reflex' }
+  }
+  if (target === 'intel') {
+    return { upscaler: 'xess', upscalerMode: 'performance', generation: 'default', generator: 'xess', notice: 'Intel XeSS Performance (Frame Generation Off)' }
+  }
+  return { upscaler: 'fsr', upscalerMode: 'quality', generation: '2x', generator: 'fsr', notice: 'FSR Quality + FSR FG 2×' }
+}
+
 interface Selection {
   upscaler: string
   generator: string
