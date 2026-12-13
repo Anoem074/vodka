@@ -1,5 +1,5 @@
-//! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
+//! The warm manifest: for each title pipeline made in an earlier compatible
+//! run, the name of its blob on disk (`super::blobs::name`), so that a
 //! start after the first passes over a pipeline made only for its blob
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
@@ -9,9 +9,11 @@
 //! switches.
 //!
 //! A blob's name is a hash of the host description, which follows from the
-//! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! title pipeline's key only while the pipeline-mapping source fingerprint
+//! and the other inputs below match. The source fingerprint covers shader
+//! translation and host pipeline-description code, but excludes unrelated
+//! executable data such as the per-build timestamp. The translation's
+//! settings ([`translation_settings`]), the
 //! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
 //! host's D3D12 runtime and the environment's switches. The file holds a hash
@@ -236,9 +238,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// Reads the manifest of this compatibility identity, if it is on
+/// (`make::listed`, before the listed pipelines are queued; until then every
+/// pipeline is made as without one).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -257,8 +259,8 @@ pub(crate) fn load() {
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            Some(entries) => (entries, "this identity's"),
+            None => (Entries::new(), "another identity's, replaced at the next save"),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -267,21 +269,25 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded {
+        mode,
+        path: path.clone(),
+        identity,
+        state: Mutex::new(State { entries, dirty: false }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(
-            entries = count,
-            ?mode,
-            ms,
-            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
-        );
-    } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
-    }
+    tracing::info!(
+        entries = count,
+        found,
+        path = %path.display(),
+        mapping_compat = &env!("LARP_PIPELINE_MAP_COMPAT")[..12],
+        ?mode,
+        ms,
+        "pipeline warm manifest: entries with a validated on-disk blob can be passed over undescribed"
+    );
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -464,11 +470,11 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// Source fingerprint of pipeline mapping/translation inputs, emitted by
+    /// `larp-gpu/build.rs`. It deliberately does not follow every executable
+    /// rebuild; the runtime-dependent settings remain separate below.
+    mapping: &'static str,
+    /// The translation's settings ([`translation_settings`]).
     translation: [u8; 32],
     /// The screen effects left out (`crate::shader_cache::postfx_asked`):
     /// given by the settings file, not the environment, they change the
@@ -495,7 +501,7 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(self.mapping.as_bytes());
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
@@ -514,21 +520,15 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
+/// This run's identity. It excludes the executable hash so a build-id-only
+/// release does not invalidate compatible pipeline mappings.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
     // Key the same active shadow variant as the pipeline workers. Without a
     // selected adapter there is no reliable replacement identity to reuse.
     crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        mapping: env!("LARP_PIPELINE_MAP_COMPAT"),
         translation: translation_settings(),
         // The settings file is read before the title runs (`larp_hle::settings::load`),
         // so before its first pipeline loads the manifest (`make::listed`).
@@ -577,13 +577,6 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
-}
-
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -657,7 +650,7 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
-            exe: [1; 32],
+            mapping: env!("LARP_PIPELINE_MAP_COMPAT"),
             translation: [2; 32],
             postfx: Strips::default(),
             diagnostics: false,
@@ -680,7 +673,7 @@ mod tests {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("pipeline mapping sources", |p| p.mapping = "another mapping ABI"),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
             ("vignette left out", |p| p.postfx.vignette = true),
