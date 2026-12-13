@@ -87,6 +87,7 @@ $metrics = Get-Metrics $sample
 $sampleCsv = "$base-sample.csv"
 $sample | Export-Csv -LiteralPath $sampleCsv -NoTypeInformation -Encoding utf8
 $log = if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout -Raw } else { '' }
+$dimensions = Get-ObservedDimensions $log
 $hitchLines = @($log -split "`r?`n" | Where-Object { $_ -match 'hitch: frame interval exceeded threshold' })
 $avgPrepMs = Get-AverageLogField $hitchLines 'prep_ms'
 $avgGpuWaitMs = Get-AverageLogField $hitchLines 'gpu_wait_ms'
@@ -128,6 +129,9 @@ $summary = [ordered]@{
     sample_start_elapsed_us = $startUs
     sample_end_elapsed_us = $endUs
     rendered = $metrics
+    observed_dimensions = $dimensions
+    runtime = @{ executable_file_version = (Get-Item -LiteralPath $exePath).VersionInfo.FileVersion; executable_product_version = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion }
+    capture_overhead = @{ frame_csv_enabled = $true; gpu_timing_enabled = (-not [string]::IsNullOrWhiteSpace($env:LARP_GPU_TIMING)); note = 'Frame CSV uses buffered writes and periodic flushes. GPU timing is invasive and disables submit-ahead; do not compare a timing-instrumented run to an uninstrumented performance run.' }
     comparison = $comparison
     displayed_fps = 'not measured by present-interval CSV; use supported Intel/XeSS/PresentMon diagnostics'
     session_hitch_count = $hitchLines.Count

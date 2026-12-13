@@ -16760,6 +16760,54 @@ mod int_image_load_tests {
         }
     }
 
+    /// Minimal synthetic compute shader using a root UAV so the translated
+    /// shader can be dispatched without any game-specific descriptor tables.
+    pub(super) fn arithmetic_program(body: &[u32]) -> NativeProgram {
+        let mut words = vec![s_mov_b32(6, 0x80), s_mov_b32(7, 0x80)];
+        words.extend((0..4u8).map(|i| vop1(0x001, i, i as u16)));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 4, 0));
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
     pub(super) fn emit_program(native: &NativeProgram, p: &ir::Program) -> Vec<u8> {
         let st = structure::structure(p).expect("structure");
         let res = resource::track(p, &native.layout, native.stage, Some(&st))
@@ -17205,6 +17253,251 @@ mod int_image_load_tests {
             first_pso_time.as_secs_f64() * 1_000.0,
             warm_pso_time.as_secs_f64() * 1_000.0,
         );
+    }
+
+    #[test]
+    #[cfg(feature = "host")]
+    fn synthetic_xdat_shader_dispatches_and_reads_back_on_arc() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+
+        // The equal branch performs v0 = s2 + s3; the other path preserves
+        // s0. This exercises control flow, scalar-to-vector moves, arithmetic,
+        // and a translated root-UAV store in one small legal workload.
+        let native = arithmetic_program(&[
+            s_cmp_eq_u32(0, 1),
+            s_cbranch_scc0(1),
+            vop2(0x03, 0, 3, 2),
+        ]);
+        let container = synthetic_container(&native);
+        let shader =
+            crate::emit::translate(&container).expect("translate synthetic arithmetic shader");
+        let host = crate::emit::host::Host::new().expect("hardware D3D12 host");
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .expect("DXGI factory")
+                .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                .expect("D3D12 device adapter")
+        };
+        let desc = unsafe { adapter.GetDesc1().expect("adapter description") };
+        assert_eq!(
+            (desc.VendorId, desc.DeviceId),
+            (0x8086, 0xe20b),
+            "expected Intel Arc B580"
+        );
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .expect("create translated compute PSO");
+        let device = &host.device;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut output: Option<ID3D12Resource> = None;
+        // SAFETY: committed buffer description and output pointer are valid.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut output,
+                )
+                .expect("create UAV output buffer");
+        }
+        let output = output.expect("UAV output resource");
+
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..desc
+        };
+        // SAFETY: committed readback buffer description and output pointer are valid.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &readback_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .expect("create readback buffer");
+        }
+        let readback = readback.expect("readback resource");
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("command allocator");
+        let query_desc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: 2,
+            NodeMask: 0,
+        };
+        let mut query_heap: Option<ID3D12QueryHeap> = None;
+        unsafe {
+            device
+                .CreateQueryHeap(&query_desc, &mut query_heap)
+                .expect("timestamp query heap");
+        }
+        let query_heap = query_heap.expect("timestamp query heap result");
+        let timestamp_desc = D3D12_RESOURCE_DESC {
+            Width: 256,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..readback_desc
+        };
+        let mut timestamp_readback: Option<ID3D12Resource> = None;
+        // SAFETY: committed readback buffer description and output pointer are valid.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &timestamp_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut timestamp_readback,
+                )
+                .expect("create timestamp readback buffer");
+        }
+        let timestamp_readback = timestamp_readback.expect("timestamp readback resource");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, Some(&pso))
+        }
+        .expect("command list");
+        let constants = [2.0f32.to_bits(), 2.0f32.to_bits(), 1.25f32.to_bits(), 3.5f32.to_bits()];
+        unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRoot32BitConstants(
+                0,
+                constants.len() as u32,
+                constants.as_ptr().cast(),
+                0,
+            );
+            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.SetPipelineState(&pso);
+            list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.Dispatch(1, 1, 1);
+            let unequal_constants = [2.0f32.to_bits(), 3.0f32.to_bits(), 1.25f32.to_bits(), 3.5f32.to_bits()];
+            list.SetComputeRoot32BitConstants(
+                0,
+                unequal_constants.len() as u32,
+                unequal_constants.as_ptr().cast(),
+                0,
+            );
+            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress() + 4);
+            list.Dispatch(1, 1, 1);
+            list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&output),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+                ..Default::default()
+            }]);
+            list.CopyBufferRegion(&readback, 0, &output, 0, 8);
+            list.ResolveQueryData(
+                &query_heap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                0,
+                2,
+                &timestamp_readback,
+                0,
+            );
+            list.Close().expect("close command list");
+        }
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("direct queue");
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(
+                list.cast().expect("cast graphics command list"),
+            )]);
+        }
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence");
+        unsafe {
+            queue.Signal(&fence, 1).expect("signal fence");
+        }
+        while unsafe { fence.GetCompletedValue() } < 1 {
+            std::thread::yield_now();
+        }
+        let frequency = unsafe { queue.GetTimestampFrequency() }.expect("GPU timestamp frequency");
+        let range = D3D12_RANGE { Begin: 0, End: 8 };
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&range), Some(&mut mapped))
+                .expect("map readback");
+        }
+        let actual = unsafe { std::slice::from_raw_parts(mapped.cast::<f32>(), 2) };
+        unsafe {
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        let timestamp_range = D3D12_RANGE { Begin: 0, End: 16 };
+        let mut timestamp_mapped = std::ptr::null_mut();
+        unsafe {
+            timestamp_readback
+                .Map(0, Some(&timestamp_range), Some(&mut timestamp_mapped))
+                .expect("map timestamps");
+        }
+        let times = unsafe { std::slice::from_raw_parts(timestamp_mapped.cast::<u64>(), 2) };
+        let gpu_us = times[1].saturating_sub(times[0]) as f64 * 1_000_000.0 / frequency as f64;
+        unsafe {
+            timestamp_readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        let expected_taken = if constants[0] == constants[1] {
+            f32::from_bits(constants[2]) + f32::from_bits(constants[3])
+        } else {
+            f32::from_bits(constants[0])
+        };
+        let unequal_constants = [2.0f32.to_bits(), 3.0f32.to_bits(), 1.25f32.to_bits(), 3.5f32.to_bits()];
+        let expected_skipped = if unequal_constants[0] == unequal_constants[1] {
+            f32::from_bits(unequal_constants[2]) + f32::from_bits(unequal_constants[3])
+        } else {
+            f32::from_bits(unequal_constants[0])
+        };
+        eprintln!(
+            "synthetic translated dispatches: expected=[{expected_taken}, {expected_skipped}], actual={actual:?}, GPU elapsed={gpu_us:.3} us (two dispatches, single sample)"
+        );
+        assert_eq!(actual[0].to_bits(), expected_taken.to_bits(), "taken branch must match CPU reference");
+        assert_eq!(actual[1].to_bits(), expected_skipped.to_bits(), "skipped branch must match CPU reference");
     }
 }
 

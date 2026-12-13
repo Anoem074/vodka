@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Dispatch a locally generated DXBC/XDAT arithmetic-and-branch shader on the physical Arc B580 along both branch paths, read back both UAV results, compare bit-exactly with the CPU reference, and record a D3D12 GPU timestamp. This is a two-dispatch synthetic correctness probe, not a game-performance result.
+- Log swap-chain output dimensions on creation and capture observed output/upscaler input dimensions in benchmark summaries. Title-owned TAAU input resolution is explicitly reported as unavailable when VODKA has no upscaler dispatch to observe.
+- Extend benchmark reports with p95/P99 frametimes, 16.67/33.33 ms stutter counts and frame-time consistency. Add a matched-run bootstrap comparison that requires scene, settings fingerprint, runtime and cache metadata and never treats frames as independent samples.
+- Record frame-CSV/GPU-timing instrumentation in benchmark summaries and explain that GPU timing changes submission behavior; add metric, dimension-parser and synthetic repeated-comparison fixtures.
 - Add a full synthetic DXBC/XDAT-to-DXIL translator fixture and an Intel Arc B580 D3D12 PSO acceptance test; timing output is explicitly marked as non-dispatch/non-FPS data.
 - Verify Resizable BAR enabled on the physical Arc B580, validate benchmark percentile and baseline-comparison calculations with deterministic frametime data, and build a detached clean upstream release baseline for later paired gameplay comparisons.
 - Add opt-in `LARP_FRAME_CSV` output with monotonic elapsed time, rendered-present interval, and per-interval rendered FPS; no file is opened unless explicitly requested. `scripts/game-benchmark.ps1` provides warmup, fixed-duration scene capture, raw sample CSV, lows, conservative hitch-based bottleneck indicators, baseline comparison, and full renderer logs for later gameplay runs.
