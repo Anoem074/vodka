@@ -313,7 +313,8 @@ test('startup recovery renders localized notices and opens only the relevant des
     commitCapturedKey: token => calls.push(['binding', token]),
     t, esc, backendText, tx: (...args) => esc(t(...args)), icons: {}, notice: undefined,
     setupChecks: [{ fix: true }], isBulkSetupFix: () => true,
-    config: { paths: { gameDir: 'F:/old', larpExe: 'F:/vodka.exe' } },
+    config: { paths: { gameDir: 'F:/old', larpExe: 'F:/vodka.exe' }, launch: { console: 'series-x' } },
+    settingValue: () => 'default',
     pathFields: [{ key: 'gameDir', label: 'Game Folder' }], updateInstalling: false, updateRevision: 0,
     tab: 'Play', capturingBind: {}, runtimeBusy: false, runtimeRequest: 0, renderPane() {},
     el(id) {
@@ -352,6 +353,22 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.notEqual(t('Open Runtimes'), 'Open Runtimes')
     assert.equal(show('gameBuild'), 'notice-pick-game')
     assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+  }
+  for (const code of ['887A0005', '887A0006', '887A0007']) {
+    const result = state.refineFailureNotice({
+      startupError: null,
+      message: `GPU failure (0x${code}). Check the driver and see launcher.log for details.`,
+    })
+    assert.ok(result.text.includes(`0x${code}`), result.text)
+    assert.ok(!result.text.includes('GPU memory pressure'), result.text)
+    assert.ok(result.actions.some(action => action.action === 'open-logs'))
+  }
+  state.setupChecks = []
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const result = state.refineFailureNotice({ startupError: null, message: 'Out of VRAM' })
+    const text = result.text.replace(/[\u2068\u2069]/g, '')
+    assert.ok(text.includes(t('lower Texture Detail (-1 or -2)')), code)
   }
   assert.deepEqual(calls, [])
   state.wireEvents()

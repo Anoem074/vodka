@@ -414,6 +414,7 @@ export default {
   "Fur display quality": "毛皮算繪品質",
   "GPU Driver Reset / Device Removed ({0})": "GPU 驅動已重置或裝置被移除（{0}）",
   "GPU failure (0x{0})": "顯示卡發生錯誤（0x{0}）",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "顯示卡錯誤（0x{0}）。這表示裝置或驅動程式已重設，但單憑此錯誤無法確認 VRAM 耗盡。降低畫質前，請檢查顯示卡驅動程式與 launcher.log。",
   "GPU preferences are a Windows setting.": "GPU 喜好設定由 Windows 管理。",
   "GPU used by vodka.exe": "vodka.exe 使用的 GPU",
   "Game": "遊戲",

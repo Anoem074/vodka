@@ -422,6 +422,7 @@ export default {
   "Fur display quality": "Качество отображения меха",
   "GPU Driver Reset / Device Removed ({0})": "Сбой драйвера или потеря графического устройства ({0})",
   "GPU failure (0x{0})": "Сбой видеокарты (0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "Сбой GPU (0x{0}). Это указывает на сброс устройства или драйвера, но само по себе не подтверждает нехватку VRAM. Проверьте драйвер видеокарты и launcher.log, прежде чем снижать настройки графики.",
   "GPU preferences are a Windows setting.": "Выбор видеокарты настраивается в Windows.",
   "GPU used by vodka.exe": "GPU, используемый vodka.exe",
   "Game": "Игра",

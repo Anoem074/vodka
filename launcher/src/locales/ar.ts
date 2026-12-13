@@ -355,6 +355,7 @@ export default {
   "Full": "كامل",
   "Fur display quality": "جودة عرض الفراء",
   "GPU failure (0x{0})": "عطل في بطاقة الرسومات (0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "فشل في وحدة معالجة الرسومات (0x{0}). يشير هذا إلى إعادة تعيين الجهاز أو برنامج التشغيل، لكنه لا يؤكد وحده نفاد ذاكرة VRAM. تحقّق من برنامج تشغيل الرسومات وملف launcher.log قبل خفض إعدادات الرسومات.",
   "GPU preferences are a Windows setting.": "تفضيلات بطاقة الرسومات من إعدادات Windows.",
   "GPU used by vodka.exe": "معالج الرسومات (GPU) المستخدم لتشغيل vodka.exe",
   "Game": "اللعبة",

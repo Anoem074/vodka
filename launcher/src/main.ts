@@ -526,8 +526,18 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     }
   }
 
-  if (gpuCode || isVramOom) {
-    const prefix = gpuCode ? t('GPU failure (0x{0})', gpuCode.toUpperCase()) : t('Out of video memory')
+  if (gpuCode) {
+    return {
+      text: t('GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.', gpuCode.toUpperCase()),
+      actions: [
+        { label: 'Open Logs Folder', action: 'open-logs', primary: true },
+        { label: t('Open Graphics Settings'), action: 'notice-open-graphics' },
+      ],
+    }
+  }
+
+  if (isVramOom) {
+    const prefix = t('Out of video memory')
 
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => t(c.title)).join(', ')

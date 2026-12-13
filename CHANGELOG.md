@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Diagnose DXGI device-removed/hung/reset failures separately from explicit out-of-VRAM errors. The launcher no longer presents lowering texture quality or other VRAM reductions as the diagnosis for a generic driver/device reset.
 - Dispatch a locally generated DXBC/XDAT arithmetic-and-branch shader on the physical Arc B580 along both branch paths, read back both UAV results, compare bit-exactly with the CPU reference, and record a D3D12 GPU timestamp. This is a two-dispatch synthetic correctness probe, not a game-performance result.
 - Log swap-chain output dimensions on creation and capture observed output/upscaler input dimensions in benchmark summaries. Title-owned TAAU input resolution is explicitly reported as unavailable when VODKA has no upscaler dispatch to observe.
 - Extend benchmark reports with p95/P99 frametimes, 16.67/33.33 ms stutter counts and frame-time consistency. Add a matched-run bootstrap comparison that requires scene, settings fingerprint, runtime and cache metadata and never treats frames as independent samples.

@@ -441,6 +441,7 @@ export default {
   "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.": "Réinitialisation du pilote GPU / périphérique supprimé (0x887A0005) : sur NVIDIA, appliquez le profil NVIDIA dans Paramètres → Avancé (cela règle le tas de shaders à 2 Go). Sur les GPU de 8 Go, utilisez le profil Series S et fermez les navigateurs et les superpositions.",
   "GPU Driver Reset / Device Removed ({0})": "Réinitialisation du pilote GPU / périphérique supprimé ({0})",
   "GPU failure (0x{0})": "Erreur du GPU (0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "Erreur GPU (0x{0}). Cela signale une réinitialisation du périphérique ou du pilote, mais ne confirme pas à lui seul un manque de VRAM. Vérifiez le pilote graphique et launcher.log avant de réduire les paramètres graphiques.",
   "GPU preferences are a Windows setting.": "Le choix du GPU se fait dans les paramètres de Windows.",
   "GPU used by vodka.exe": "GPU utilisé par vodka.exe",
   "Game": "Jeu",

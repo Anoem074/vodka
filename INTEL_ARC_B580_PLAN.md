@@ -15,7 +15,7 @@ This is a repository-wide initiative. The local Arc B580 has now exercised Intel
 - The official FG sample was built and run on the B580 with 2x, 3x and 4x output multipliers. Each run reported at least 52 steady-state successful frame-generation presents after the expected initial `WARNING_TOO_FEW_FRAMES` warm-up result, and instrumented local sample copies logged successful XeSS-FG and XeLL context-destroy calls. A separate 12-frame run exited with code 0; the longer 60/240-frame runs logged correct steady-state statuses and teardown but returned code 1, which remains unexplained. XeSS Inspector showed the live FG context, XeLL Low Latency ON, valid frame history and ordered markers. Inspector did not expose a direct XMX-utilization counter in the views available here, so XMX execution is not claimed as measured.
 - `scripts/d3d12-microbench` built and ran against the B580. One run measured 10,000 empty submissions at 105 ns/submission CPU time, 100,000 RTV descriptor writes at 100 ns/write, 8,192 barriers with 1.07 ms recording and 0.62 ms submit-plus-fence time, and 512 MiB of default-to-readback copies at 10,596 MiB/s end-to-end. These are isolated synthetic API/transfer measurements, not VODKA/game FPS or pure VRAM bandwidth. The test read a 11,349 MiB current DXGI local-memory budget with 64 MiB in use at the time; this varies with WDDM and other processes.
 - Synthetic B580 D3D12 tests passed for command-list ring lifetimes, shared conversion heaps, guest-queue wait masks, and byte-exact GPU detiling. The detiling test could not enable the Windows D3D12 debug layer because the Graphics Tools/SDK layer is absent; the CPU/GPU output comparison still passed with that optional validation omitted.
-- Intel Graphics Software later confirmed Resizable BAR enabled. No legal game workload/capture was available for visual comparison, cache cold/warm timing, or game FPS measurement. No game-performance result is claimed.
+- Intel Graphics Software later confirmed Resizable BAR enabled. A user-provided launcher log now records one capped gameplay run; its game-file provenance is not independently verified, it lacks actual internal-resolution/GPU-time evidence, and it ends with a device removal. It is not a matched performance benchmark or visual-correctness result.
 
 ## Source and documentation audit
 
@@ -157,6 +157,10 @@ The game workload is still unavailable, so no game FPS or visual-correctness res
 
 ## Unresolved items
 
+- The 2026-12-13 launcher log records a real Arc B580 device removal (`0x887A0005`) after the relay waited 30 seconds; 5 of 315,033 submissions remained unfinished. The run did not have D3D12 debug-layer messages, and the logged device reason does not identify the cause. The launcher’s crash advice was incorrectly labeling this as GPU memory pressure despite card use around 1.94 GiB against an 11.35 GiB budget; DXGI reset codes are now separated from explicit out-of-VRAM errors. A controlled repeat with D3D12/DRED diagnostics and driver version is still required before changing queue or memory behavior.
+- The same run used a 60 FPS cap and reported 1920×1080 output, but title-owned TAAU internal resolution was not measured. XeSS runtime reporting showed 2.0.2, and Frame Generation timing stayed at 0.0 ms; the run therefore does not validate XeSS 3.0.2 Frame Generation or native internal 1080p.
+- Cold shader preparation reported 0 cached / 25,753 newly translated shaders. During gameplay, pipeline creation coincided with 442–514 ms preparation hitches and thousands of pipelines being made. The run populated shader and pipeline caches, but no warm-cache repeat is available to measure the improvement.
+
 ## Phase status
 
 | Phase | Status | Evidence / remaining gate |
@@ -170,12 +174,12 @@ The game workload is still unavailable, so no game FPS or visual-correctness res
 | 7. Compilation and caching | Replacement shader build parallelism optimized and measured | Exact 109-variant replacement build was 2.07x faster at 16 vs 4 DXC workers on the target CPU; build ceiling is now 16 and follows Cargo job limits. Title shader cache/PSO hit rates remain unmeasured. |
 | 8. D3D12 performance | Repeated synthetic API and GPU wave tests implemented and run | Five B580 samples include submission, descriptors, barriers, copies, PSO and GPU timestamps. Game CPU/GPU bottlenecks and game CPU/GPU timings remain unmeasured. |
 | 9. Remaining compatibility | Partially resolved; external diagnostics and game path pending | Safe runtime fallback work is retained. Long FG sample exit code, XMX counter, standalone XeLL and in-game path remain open. |
-| 10. Automated game performance | Instrumentation and synthetic harness ready; game validation pending | Renderer frame percentiles, optional GPU timings, VRAM and cache counters are available. No game run or before/after game report exists yet. |
+| 10. Automated game performance | One capped gameplay log analyzed; matched validation pending | Renderer present percentiles are available in the log, but output is capped at 60 FPS, GPU time is zero/unavailable, internal TAAU dimensions are unknown, and no before/after pair exists. |
 | 11. Production builds | Renderer and launcher built from final source | Fat-LTO renderer release and Tauri release build succeed; renderer version command passes. No profile setting change or installer package created. |
 
 - VODKA's in-game SR/FG path, direct XMX utilization, full visual correctness, long-session stability, and user-perceived latency remain unverified. Intel Graphics Software later confirmed Resizable BAR enabled.
 - XeLL standalone latency mode is not exposed and should remain unresolved until pacing/limiter/Reflex interactions are proven safe.
-- No game FPS, 1%/0.1% low, stutter, or loading-time measurements exist yet; Intel-specific shader/queue tuning and Arc presets remain measurement-dependent. The synthetic D3D12 timing data is not a game-performance result.
+- One 60 FPS-capped run reports present-based 1%/0.1% low estimates and pipeline-related preparation hitches, but it does not measure uncapped performance, internal render resolution, GPU frame time, cold/warm comparison, or a matched baseline. Intel-specific shader/queue tuning and Arc presets remain measurement-dependent. The synthetic D3D12 timing data is not a game-performance result.
 
 ## Phases 12–19 execution update
 
@@ -330,7 +334,7 @@ This phase adds no game workload or proprietary assets. The game is not availabl
 - Actual Intel checks available here: translator DXIL PSO creation and the new translated branch/arithmetic/UAV dispatch/readback. No translated texture-sampling run, title frame-time attribution, title cache cold/warm pair, XeSS game dispatch, FG presentation validation or direct XMX-utilization counter is claimed.
 - Clean upstream release baseline, rollback builds and staged candidate were preserved. To make comparison parity reviewable, use the same scene/settings/runtime/cache manifest and at least three baseline/candidate run pairs with `scripts/compare-game-benchmarks.ps1`. The clean baseline uses upstream `main`; the candidate uses the Intel branch. Changing branch versions cannot by itself establish exact game/runtime parity.
 
-### Remaining gates (game unavailable)
+### Remaining gameplay validation gates
 
 1. Capture the target title at output 1920×1080 and record the actual title-owned TAAU input resolution. Confirm visual correctness in a repeatable scene before claiming native rendering.
 2. Compare clean upstream and candidate in that same scene with matched settings/runtime and cache state. Use three or more independent run pairs and keep rendered FPS separate from generated/displayed FPS.

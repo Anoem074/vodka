@@ -355,6 +355,7 @@ export default {
   "Full": "Tam",
   "Fur display quality": "Kürk görüntüleme kalitesi",
   "GPU failure (0x{0})": "GPU hatası (0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "GPU hatası (0x{0}). Bu, aygıtın veya sürücünün sıfırlandığını bildirir ancak tek başına VRAM'in tükendiğini doğrulamaz. Grafik ayarlarını düşürmeden önce grafik sürücüsünü ve launcher.log dosyasını kontrol edin.",
   "GPU preferences are a Windows setting.": "GPU tercihleri Windows ayarlarından yönetilir.",
   "GPU used by vodka.exe": "vodka.exe'nin kullandığı GPU",
   "Game": "Oyun",

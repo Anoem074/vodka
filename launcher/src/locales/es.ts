@@ -378,6 +378,7 @@ export default {
   "Full": "Completo",
   "Fur display quality": "Calidad del pelaje",
   "GPU failure (0x{0})": "Fallo de la GPU (0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "Fallo de la GPU (0x{0}). Esto indica un reinicio del dispositivo o del controlador, pero no confirma por sí solo que se haya agotado la VRAM. Comprueba el controlador gráfico y launcher.log antes de reducir la calidad gráfica.",
   "GPU preferences are a Windows setting.": "Las preferencias de GPU se configuran en Windows.",
   "GPU used by vodka.exe": "GPU que usa vodka.exe",
   "Game": "Juego",

@@ -406,6 +406,7 @@ export default {
   "Fur display quality": "동물 털 렌더링 품질",
   "GPU Driver Reset / Device Removed ({0})": "GPU 드라이버 재설정 / 장치 제거됨 ({0})",
   "GPU failure (0x{0})": "GPU 오류(0x{0})",
+  "GPU failure (0x{0}). This reports a device or driver reset; it does not by itself confirm VRAM exhaustion. Check the graphics driver and launcher.log before lowering graphics settings.": "GPU 오류(0x{0}). 장치 또는 드라이버가 재설정되었음을 나타내지만, 이것만으로 VRAM 부족이 확인되는 것은 아닙니다. 그래픽 설정을 낮추기 전에 그래픽 드라이버와 launcher.log를 확인하세요.",
   "GPU preferences are a Windows setting.": "GPU 기본 설정은 Windows에서 변경할 수 있습니다.",
   "GPU used by vodka.exe": "vodka.exe에서 사용하는 GPU",
   "Game": "게임",
