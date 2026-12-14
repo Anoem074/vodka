@@ -112,12 +112,13 @@ function Invoke-Sample {
         $process.Refresh()
         Start-Sleep -Milliseconds 250
         $lines = @($capture.Lines.ToArray() | Where-Object { $_ -like "$($process.Id):*" } | ForEach-Object { $_.Substring("$($process.Id): ".Length) })
+        $lines += "PROCESS_EXIT=$($process.ExitCode)"
         [IO.File]::WriteAllLines($LogPath, $lines, [Text.UTF8Encoding]::new($false))
         $adapter = $lines | Where-Object { $_ -match 'Selected adapter:|Selected GPU:' } | Select-Object -First 1
         if ($adapter -notmatch 'Arc\(TM\) B580') { throw "$Name did not identify the Arc B580. See '$LogPath'. Adapter: $adapter" }
         if ($process.ExitCode -ne 0 -and -not $AllowNonZeroExit) { throw "$Name exited with $($process.ExitCode). See '$LogPath'." }
         $errors = @($lines | Where-Object { $_ -match 'failed with:|ERROR|Error:' })
-        Write-Host ("PASS {0}: process exit {1}; {2}; log={3}" -f $Name, $process.ExitCode, $adapter, $LogPath)
+        Write-Host ("Observed {0}: process exit {1}; {2}; log={3}" -f $Name, $process.ExitCode, $adapter, $LogPath)
         foreach ($line in $errors) { "  diagnostic: $line" }
         return $lines
     } finally { $capture.Dispose() }
@@ -153,6 +154,9 @@ foreach ($mode in $srModes) {
 $fgSource = Join-Path $SdkRoot 'samples\basic_sample_frame_generation'
 $fgValidationSource = Join-Path (Join-Path $SdkRoot 'samples') ("vodka-validation-fg-{0}" -f [guid]::NewGuid().ToString('N'))
 Copy-Item -LiteralPath $fgSource -Destination $fgValidationSource -Recurse
+. (Join-Path $PSScriptRoot 'xess-exit-trace.ps1')
+$window = Join-Path $fgValidationSource 'Win32Application.cpp'
+Set-Content -LiteralPath $window -Value (Add-XessExitTrace (Get-Content -LiteralPath $window -Raw)) -NoNewline
 $fgCpp = Join-Path $fgValidationSource 'basic_sample.cpp'
 $fgText = Get-Content -LiteralPath $fgCpp -Raw
 $statusPattern = '(?s)ThrowIfFailed\(xefgSwapChainGetLastPresentStatus.*?\);'
@@ -186,6 +190,7 @@ foreach ($count in $InterpolatedFrames) {
     if ($lines -notcontains 'VALIDATION_FG_CONTEXT_DESTROY_OK' -or $lines -notcontains 'VALIDATION_XELL_CONTEXT_DESTROY_OK') {
         throw "XeSS-FG $($multiplier)x did not confirm both FG and XeLL context destruction. See '$log'."
     }
+    Assert-XessExit $lines
     Write-Host ("PASS XeSS-FG {0}x: {1} steady-state successful presents; FG/XeLL contexts destroyed; process exit recorded in log." -f $multiplier, $successfulFrames.Count)
 }
 
