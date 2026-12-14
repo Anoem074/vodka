@@ -31,6 +31,9 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
                 constants = values.len();
                 return;
             }
+            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
+            (12, 28) if ops[2] == u64::from(super::pred::ORD) =>
+                u32::from(!f(0).is_nan() && !f(1).is_nan()),
             (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
@@ -48,6 +51,60 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
         super::V::Inst(i) => values[constants + i as usize],
         super::V::Const(i) => values[i as usize],
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn ray_field_reads_reuse_raw_geometry_before_packing() {
+    for committed in [false, true] {
+        let mut s = super::Shader::new(false);
+        let c = s.entry;
+        let rq = s.m.i32(42);
+        let before = s.m.inst_count();
+        let (fields, geometry) = super::rayquery::query_fields(&mut s, c, rq, committed);
+        assert_eq!(s.m.inst_count() - before, 6); // five getters and one shift
+        assert_eq!(geometry, super::V::Inst((before + 3) as u32));
+        assert_eq!(fields[3], super::V::Inst((before + 5) as u32));
+        s.m.terminate(c, super::Term::Ret);
+        let mut constants = Vec::new();
+        let mut getters = Vec::new();
+        dxil_records(&s.m.write(), |block, code, ops| match (block, code) {
+            (11, 4) => constants.push(ops[0] >> 1),
+            (12, 34) => {
+                let next = constants.len() + getters.len();
+                getters.push(constants[next - ops[4] as usize]);
+            }
+            (12, 2) => {
+                assert_eq!(ops[2], super::Bin::Shl as u64);
+                assert_eq!(ops[0], 2); // fourth getter, followed by primitive ID
+                assert_eq!(constants[constants.len() + getters.len() - ops[1] as usize], 8);
+            }
+            _ => {}
+        });
+        let expected = if committed { [208, 215, 207, 209, 210] } else { [202, 214, 201, 203, 204] };
+        assert_eq!(getters, expected);
+    }
+}
+
+#[test]
+fn paired_ray_coordinates_preserve_every_nan_mask_and_interval_gate() {
+    for mask in 0..64 {
+        for gate in [false, true] {
+            let got = scalar_bits(|s, c| {
+                let inputs: [super::V; 6] = std::array::from_fn(|i| {
+                    let ordinary = [0, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000];
+                    let nan = if i % 2 == 0 { 0x7fc00123 } else { 0xff800123 };
+                    s.m.f32(if mask & (1 << i) == 0 { ordinary[i] } else { nan })
+                });
+                let [a, b, d, x, y, z] = inputs;
+                let before = s.m.inst_count();
+                let valid = s.m.bool(gate);
+                let result = super::rayquery::ordered_coordinates(s, c, valid, [a, b, d], [x, y, z]);
+                assert_eq!(s.m.inst_count() - before, 6);
+                result
+            });
+            assert_eq!(got != 0, gate && mask == 0, "mask {mask}, gate {gate}");
+        }
     }
 }
 
