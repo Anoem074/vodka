@@ -16,6 +16,51 @@ use super::super::meshexact::{self, MeshExact, Shape};
 use super::super::shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, flags, mesh_report_cell as cell};
 use super::{Lower, Lowered, Parts, Why};
 
+fn clamped_counts(s: &mut super::Shader, c: usize, raw: [V; 2], limits: [V; 2]) -> (V, V) {
+    let mut clamp = |value, limit| {
+        if let (Some(n), Some(max)) = (s.m.int_value(value), s.m.int_value(limit)) {
+            // Module constants are sign-extended. The DXIL compare is unsigned.
+            return if (n as u32) < (max as u32) { value } else { limit };
+        }
+        let fits = s.m.cmp(c, pred::IULT, value, limit);
+        s.m.select(c, fits, value, limit)
+    };
+    let v = clamp(raw[0], limits[0]);
+    let p = if raw[0] == raw[1] && limits[0] == limits[1] {
+        v
+    } else {
+        clamp(raw[1], limits[1])
+    };
+    (v, p)
+}
+
+#[test]
+fn mesh_count_clamp_preserves_unsigned_bounds_and_independent_outputs() {
+    let mut s = super::Shader::new(false);
+    let c = s.entry;
+    let limits = [s.m.i32(128), s.m.i32(256)];
+    let start = s.m.inst_count();
+    for n in [0, 1, 127, 128, 129, 255, 256, 257, 0x80000000, u32::MAX] {
+        let raw = s.m.i32(n);
+        let (v, p) = clamped_counts(&mut s, c, [raw; 2], limits);
+        assert_eq!(s.m.int_value(v), Some(i64::from(n.min(128))));
+        assert_eq!(s.m.int_value(p), Some(i64::from(n.min(256))));
+    }
+    assert_eq!(s.m.inst_count(), start);
+    let x = s.m.bin(c, Bin::Add, limits[0], limits[1]);
+    let y = s.m.bin(c, Bin::Sub, limits[1], limits[0]);
+    for (raw, max, expected) in [
+        ([x, x], [limits[0]; 2], 2),
+        ([x, x], limits, 4),
+        ([x, y], [limits[0]; 2], 4),
+    ] {
+        let before = s.m.inst_count();
+        let (v, p) = clamped_counts(&mut s, c, raw, max);
+        assert_eq!(s.m.inst_count() - before, expected);
+        assert_eq!(v == p, expected == 2);
+    }
+}
+
 impl Lower<'_> {
     /// Whether the count call and the culls wait for the plan's block
     /// (`LARP_MESH_EXACT=1` and a plan that holds). First drops a plan whose
@@ -84,10 +129,7 @@ impl Lower<'_> {
         };
         let c = self.cur;
         let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
-        let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
-        let v = self.s.m.select(c, v_in, vr, mv);
-        let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
-        let p = self.s.m.select(c, p_in, pr, mp);
+        let (v, p) = clamped_counts(&mut self.s, c, [vr, pr], [mv, mp]);
         self.mesh_counts = Some((v, p));
         match self.mesh_mode {
             MeshExact::Live => {
