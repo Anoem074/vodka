@@ -125,6 +125,7 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 const FFX_OK: u32 = 0;
 const FFX_ERROR: u32 = 1;
 
+type OptimalInput = unsafe extern "C" fn(Handle, *const [u32; 2], i32, *mut [u32; 2], *mut [u32; 2], *mut [u32; 2]) -> i32;
 type GetVersion = unsafe extern "C" fn(*mut Version) -> i32;
 type CreateContext = unsafe extern "C" fn(device: *mut c_void, context: *mut Handle) -> i32;
 type BuildPipelines = unsafe extern "C" fn(Handle, library: *mut c_void, blocking: bool, flags: u32) -> i32;
@@ -138,6 +139,7 @@ type SetLogging = unsafe extern "C" fn(Handle, level: i32, Option<LogCallback>) 
 
 /// The runtime's exports.
 struct Api {
+    optimal: OptimalInput,
     create: CreateContext,
     build: BuildPipelines,
     init: Init,
@@ -241,6 +243,7 @@ fn load() -> Result<String, String> {
     // `xess_d3d12.h`).
     let api = unsafe {
         Api {
+            optimal: std::mem::transmute::<usize, OptimalInput>(export(module, c"xessGetOptimalInputResolution")?),
             create: std::mem::transmute::<usize, CreateContext>(export(module, c"xessD3D12CreateContext")?),
             build: std::mem::transmute::<usize, BuildPipelines>(export(module, c"xessD3D12BuildPipelines")?),
             init: std::mem::transmute::<usize, Init>(export(module, c"xessD3D12Init")?),
@@ -316,6 +319,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
+        r if r <= 1.30 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
@@ -347,6 +351,18 @@ struct State {
 unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
 
+#[derive(Clone, Copy, Default)]
+struct InputRange {
+    min: [u32; 2],
+    max: [u32; 2],
+}
+
+impl InputRange {
+    fn accepts(self, size: [u32; 2]) -> bool {
+        (0..2).all(|axis| self.min[axis] > 0 && (self.min[axis]..=self.max[axis]).contains(&size[axis]))
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(api) = API.get() {
@@ -361,6 +377,7 @@ impl Drop for Runtime {
 /// The XeSS side of a context the title made: none where the runtime
 /// refused it.
 pub(crate) struct Context {
+    range: InputRange,
     runtime: Option<Arc<Runtime>>,
     /// The title's create flags, largest render size and output size.
     flags: u32,
@@ -406,7 +423,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let output = [read(0x1C), read(0x20)];
     let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
     let (quality, quality_name) = preset(ratio);
-    let mut ctx = Context { runtime: None, flags, max_render, output, quality };
+    let mut ctx = Context { range: InputRange::default(), runtime: None, flags, max_render, output, quality };
     let refused = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!("XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing");
@@ -425,6 +442,14 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // SAFETY: the context just made; a callback that lives for the program.
     unsafe { (api.logging)(handle, 2, Some(log)) };
     let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
+    let mut optimal = [0; 2];
+    // SAFETY: live context and three disjoint xess_2d_t (two u32) outputs.
+    let code = unsafe { (api.optimal)(handle, &output, quality, &mut optimal, &mut ctx.range.min, &mut ctx.range.max) };
+    tracing::info!(code, quality, ?optimal, min = ?ctx.range.min, max = ?ctx.range.max, "XeSS input bounds");
+    if code < SUCCESS || !ctx.range.accepts(optimal) {
+        refused(format!("invalid input resolution query ({code})"));
+        return (ctx, FFX_ERROR);
+    }
     CREATED.fetch_add(1, Relaxed);
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
@@ -494,7 +519,7 @@ pub(crate) fn dispatch(
         SKIPPED.fetch_add(1, Relaxed);
         return Err(());
     };
-    if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
+    if !ctx.range.accepts(d.render) || d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -580,14 +605,22 @@ pub(crate) fn dispatch(
     ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
-        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        if result < SUCCESS {
+            once_failed("velocity_scale", result);
+            return Err(());
+        }
         s.velocity_scale = scale;
     }
     let multiplier =
         if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
     if s.exposure_multiplier != multiplier {
         // SAFETY: an initialised context.
-        unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        if result < SUCCESS {
+            once_failed("exposure_multiplier", result);
+            return Err(());
+        }
         s.exposure_multiplier = multiplier;
     }
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
@@ -666,6 +699,19 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_input_must_fit_both_axes() {
+        let bounds = InputRange { min: [640, 360], max: [1280, 720] };
+        for size in [[640, 360], [951, 535], [1280, 720]] {
+            assert!(bounds.accepts(size));
+        }
+        for size in [[639, 360], [640, 359], [1281, 720], [1280, 721], [0, 0]] {
+            assert!(!bounds.accepts(size));
+        }
+        assert!(!InputRange::default().accepts([0, 0]));
+        assert_eq!(preset(1.0 / 0.77).0, 105);
+    }
 
     #[test]
     fn presets_hold_the_title_ratios() {

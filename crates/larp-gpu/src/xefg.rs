@@ -319,6 +319,8 @@ struct Meter {
     last: Option<std::time::Instant>,
     presents: u32,
     shown: u64,
+    unknown: u32,
+    failures: u32,
     longest_ms: f32,
     over_50: u32,
     over_100: u32,
@@ -335,6 +337,8 @@ impl Meter {
             last: None,
             presents: 0,
             shown: 0,
+            unknown: 0,
+            failures: 0,
             longest_ms: 0.0,
             over_50: 0,
             over_100: 0,
@@ -345,7 +349,7 @@ impl Meter {
         }
     }
 
-    fn presented(&mut self, shown: u32) {
+    fn presented(&mut self, shown: Option<u32>) {
         let now = std::time::Instant::now();
         if let Some(last) = self.last {
             let ms = now.duration_since(last).as_secs_f32() * 1000.0;
@@ -355,10 +359,13 @@ impl Meter {
         }
         self.last = Some(now);
         self.presents += 1;
-        self.shown += u64::from(shown.max(1));
+        self.unknown += u32::from(shown.is_none());
+        self.shown += u64::from(shown.unwrap_or_default());
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
+                unknown_status = self.unknown,
+                runtime_failures = self.failures,
                 "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
@@ -411,14 +418,14 @@ pub(crate) fn swap_chain(
     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
     if unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) } != SUCCESS {
         tracing::warn!("XeSS frame generation: XeLL low latency mode could not be enabled; presenting without frame generation");
-        unsafe { (api.xell_destroy)(xell) };
+        unsafe { check("destroy XeLL", (api.xell_destroy)(xell)); };
         return None;
     }
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
-        unsafe { (api.xell_destroy)(xell) };
+        unsafe { check("destroy XeLL", (api.xell_destroy)(xell)); };
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
@@ -440,13 +447,13 @@ pub(crate) fn swap_chain(
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+        check("logging", (api.set_logging)(fg, LOG_WARNING, log, null_mut()));
         let code = (api.set_latency)(fg, xell);
         if code != SUCCESS { code } else { (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params) }
     };
     if code != SUCCESS {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
-        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
         return None;
     }
     let mut props = Properties::default();
@@ -454,7 +461,7 @@ pub(crate) fn swap_chain(
     let properties_code = unsafe { (api.properties)(fg, &mut props) };
     if properties_code != SUCCESS {
         tracing::warn!(code = properties_code, "XeSS frame generation: capability query failed; presenting without frame generation");
-        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
         return None;
     }
     tracing::info!(
@@ -464,7 +471,7 @@ pub(crate) fn swap_chain(
     );
     let Some((interpolated, actual)) = interpolation_count(asked(), props.max_supported_interpolations) else {
         tracing::warn!("XeSS frame generation: runtime reports no supported generated frames; presenting without frame generation");
-        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
         return None;
     };
     let most = props.max_supported_interpolations.saturating_add(1);
@@ -485,14 +492,14 @@ pub(crate) fn swap_chain(
     let set_code = unsafe { (api.set_interpolated)(fg, interpolated) };
     if set_code != SUCCESS {
         tracing::warn!(code = set_code, interpolated, "XeSS frame generation: runtime rejected generated-frame count; presenting without frame generation");
-        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
         return None;
     }
     // SAFETY: a live context and room for the returned swap chain pointer.
     let chain_code = unsafe { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) };
     if chain_code != SUCCESS || chain.is_null() {
         tracing::warn!(code = chain_code, "XeSS frame generation: proxy swap chain could not be retrieved; presenting without it");
-        unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+        unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
         return None;
     }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
@@ -500,7 +507,7 @@ pub(crate) fn swap_chain(
         Ok(sc) => sc,
         Err(e) => {
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
-            unsafe { (api.destroy)(fg); (api.xell_destroy)(xell); }
+            unsafe { check("destroy FG", (api.destroy)(fg)); check("destroy XeLL", (api.xell_destroy)(xell)); }
             return None;
         }
     };
@@ -547,11 +554,11 @@ pub(crate) fn tag(
     let r = running.as_mut()?;
     let api = api()?;
     let id = r.id;
-    sleep(api, r);
+    let mut valid = sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
     unsafe {
         for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
+            valid &= r.meter.check("tag marker", (api.xell_marker)(r.xell, id, marker));
         }
     }
     r.tagged = false;
@@ -560,6 +567,10 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    if !valid {
+        set_enabled(api, r, false);
+        return None;
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -620,23 +631,54 @@ pub(crate) fn tag(
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
-fn sleep(api: &Api, r: &mut Running) {
+fn check(operation: &'static str, code: i32) -> bool {
+    static WARNINGS: AtomicU32 = AtomicU32::new(0);
+    if code == SUCCESS {
+        return true;
+    }
+    let n = WARNINGS.fetch_add(1, Relaxed);
+    if n < 16 || n.is_power_of_two() {
+        tracing::warn!(operation, code, "Intel runtime returned a non-success status");
+    }
+    false
+}
+
+impl Meter {
+    fn check(&mut self, operation: &'static str, code: i32) -> bool {
+        let ok = check(operation, code);
+        self.failures += u32::from(!ok);
+        ok
+    }
+}
+
+fn commit_if_ok<T>(slot: &mut T, value: T, ok: bool) -> bool {
+    if ok {
+        *slot = value;
+    }
+    ok
+}
+
+fn sleep(api: &Api, r: &mut Running) -> bool {
     if r.slept != Some(r.id) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
+        let code = unsafe { (api.xell_sleep)(r.xell, r.id) };
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
-        r.slept = Some(r.id);
+        return commit_if_ok(&mut r.slept, Some(r.id), r.meter.check("sleep", code));
     }
+    true
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
-        r.enabled = on;
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if !commit_if_ok(&mut r.enabled, on, r.meter.check("enable", code)) {
+            SHOWN_EACH.store(0, Relaxed);
+            return;
+        }
         if !on {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
@@ -646,16 +688,20 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
-    let running = held();
+    let mut running = held();
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
-    let Some(r) = running.as_ref() else { return };
+    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     // SAFETY: live contexts.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
+    let valid = unsafe {
+        r.meter.check("submit end", (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END))
+            & r.meter.check("present id", (api.set_present_id)(r.fg, r.id))
+            & r.meter.check("present start", (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START))
+    };
+    if !valid || !r.tagged {
+        set_enabled(api, r, false);
     }
+    r.tagged = false;
 }
 
 /// Right after the present call: what the present showed.
@@ -665,14 +711,19 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+    let known = unsafe {
+        r.meter.check("present end", (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END));
+        r.meter.check("last status", (api.last_status)(r.fg, &mut status))
+    };
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    r.meter.presented(known.then_some(status.frames_presented));
+    SHOWN_EACH.store(0, Relaxed);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
+    if !known {
+        set_enabled(api, r, false);
+        return;
+    }
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -693,7 +744,24 @@ pub(crate) fn after_present() {
 
 #[cfg(test)]
 mod tests {
-    use super::interpolation_count;
+    use super::{commit_if_ok, interpolation_count, Meter};
+
+    #[test]
+    fn failed_runtime_calls_do_not_commit_or_invent_pictures() {
+        let mut meter = Meter::new();
+        let mut enabled = true;
+        assert!(!commit_if_ok(&mut enabled, false, meter.check("test", -1)));
+        assert!(enabled);
+        let mut slept = Some(6);
+        assert!(!commit_if_ok(&mut slept, Some(7), meter.check("test", -2)));
+        assert_eq!(slept, Some(6));
+        assert!(commit_if_ok(&mut slept, Some(7), meter.check("test", 0)));
+        assert_eq!(slept, Some(7));
+        meter.presented(None);
+        meter.presented(Some(0));
+        meter.presented(Some(3));
+        assert_eq!((meter.presents, meter.shown, meter.unknown, meter.failures), (3, 3, 1, 2));
+    }
 
     #[test]
     fn xe_ss_fg_respects_runtime_interpolation_limit() {
