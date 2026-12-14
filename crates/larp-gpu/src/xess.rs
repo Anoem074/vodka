@@ -363,6 +363,21 @@ impl InputRange {
     }
 }
 
+// Query before building pipelines. Never change preset on a live context.
+fn supported_preset(
+    preferred: (i32, &'static str),
+    input: [u32; 2],
+    mut query: impl FnMut(i32) -> Option<InputRange>,
+) -> Option<(i32, &'static str, InputRange)> {
+    let alternatives = [1.0, 1.30, 1.5, 1.7, 2.0, 2.3, 3.0].map(preset);
+    std::iter::once(preferred)
+        .chain(alternatives.into_iter().filter(|p| p.0 != preferred.0))
+        .find_map(|(id, name)| {
+            let bounds = query(id)?;
+            bounds.accepts(input).then_some((id, name, bounds))
+        })
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(api) = API.get() {
@@ -442,14 +457,20 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // SAFETY: the context just made; a callback that lives for the program.
     unsafe { (api.logging)(handle, 2, Some(log)) };
     let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
-    let mut optimal = [0; 2];
-    // SAFETY: live context and three disjoint xess_2d_t (two u32) outputs.
-    let code = unsafe { (api.optimal)(handle, &output, quality, &mut optimal, &mut ctx.range.min, &mut ctx.range.max) };
-    tracing::info!(code, quality, ?optimal, min = ?ctx.range.min, max = ?ctx.range.max, "XeSS input bounds");
-    if code < SUCCESS || !ctx.range.accepts(optimal) {
-        refused(format!("invalid input resolution query ({code})"));
+    let chosen = supported_preset((quality, quality_name), max_render, |id| {
+        let mut optimal = [0; 2];
+        let mut range = InputRange::default();
+        // SAFETY: live context and three disjoint xess_2d_t (two u32) outputs.
+        let code = unsafe { (api.optimal)(handle, &output, id, &mut optimal, &mut range.min, &mut range.max) };
+        tracing::info!(code, id, ?optimal, min = ?range.min, max = ?range.max, "XeSS input bounds");
+        (code >= SUCCESS && range.accepts(optimal)).then_some(range)
+    });
+    let Some((id, quality_name, range)) = chosen else {
+        refused(format!("no supported XeSS preset for {max_render:?} to {output:?}"));
         return (ctx, FFX_ERROR);
-    }
+    };
+    ctx.range = range;
+    ctx.quality = id;
     CREATED.fetch_add(1, Relaxed);
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
@@ -699,6 +720,22 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_plus_uses_a_compatible_preset_only() {
+        let plus = preset(1.3);
+        let input = [1477, 831];
+        let valid = InputRange { min: [1280, 720], max: input };
+        let narrow = InputRange { min: [1280, 720], max: [1477, 830] };
+        let chosen = supported_preset(plus, input, |id| match id {
+            105 => None,
+            104 => Some(valid),
+            _ => Some(narrow),
+        });
+        assert_eq!(chosen.unwrap().0, 104);
+        assert_eq!(supported_preset(plus, input, |_| Some(valid)).unwrap().0, 105);
+        assert!(supported_preset(plus, input, |_| Some(narrow)).is_none());
+    }
 
     #[test]
     fn dynamic_input_must_fit_both_axes() {
