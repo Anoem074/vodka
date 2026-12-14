@@ -240,23 +240,41 @@ fn place(key: usize) -> &'static [AtomicU64; 4] {
 /// polls test a word and sleep again.
 const LOOP_GAP: Duration = Duration::from_micros(100);
 
+// Place keys are never recycled. Reporting resets only the counters.
+type SleepHistory = (usize, Instant, &'static [AtomicU64; 4]);
+
 thread_local! {
-    /// This thread's last `Sleep` counted: the place, and when it returned.
-    static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+    static LAST_SLEEP: Cell<Option<SleepHistory>> = const { Cell::new(None) };
 }
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
+    title_sleep_from(|| at, ms, sleep);
+}
+
+/// Resolve the guest image offset only when timing is active.
+#[inline]
+pub fn title_sleep_from(at: impl FnOnce() -> usize, ms: u32, sleep: impl FnOnce()) {
+    record_sleep(crate::cardzones::times(), at, ms, sleep, place);
+}
+
+#[inline]
+fn record_sleep(
+    timed: bool,
+    at: impl FnOnce() -> usize,
+    ms: u32,
+    sleep: impl FnOnce(),
+    lookup: impl FnOnce(usize) -> &'static [AtomicU64; 4],
+) {
+    if !timed {
         return sleep();
     }
-    let key = at + 1;
-    let sums = place(key);
+    let key = at() + 1;
+    let previous = LAST_SLEEP.get().filter(|&(last, _, _)| last == key);
+    let sums = previous.map_or_else(|| lookup(key), |(_, _, sums)| sums);
     let began = Instant::now();
-    if let Some((last, returned)) = LAST_SLEEP.get()
-        && last == key
-    {
+    if let Some((_, returned, _)) = previous {
         let gap = began.duration_since(returned);
         if gap < LOOP_GAP {
             sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
@@ -267,7 +285,25 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     sums[0].fetch_add(1, Relaxed);
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
-    LAST_SLEEP.set(Some((key, returned)));
+    LAST_SLEEP.set(Some((key, returned, sums)));
+}
+
+#[test]
+fn sleep_attribution_is_lazy_and_reuses_only_the_same_site() {
+    static A: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static B: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let saved = LAST_SLEEP.replace(None);
+    let calls = Cell::new(0);
+    let wait = || calls.set(calls.get() + 1);
+    record_sleep(false, || panic!("resolved disabled caller"), 0, wait, |_| unreachable!());
+    record_sleep(true, || 7, 1, wait, |k| { assert_eq!(k, 8); &A });
+    record_sleep(true, || 7, 3, wait, |_| panic!("rescanned place table"));
+    record_sleep(true, || 0, 0, wait, |k| { assert_eq!(k, 1); &B });
+    assert_eq!(calls.get(), 4);
+    assert_eq!(A[0].load(Relaxed), 2);
+    assert_eq!(A[3].load(Relaxed), 3);
+    assert_eq!(B[0].load(Relaxed), 1);
+    LAST_SLEEP.set(saved);
 }
 
 /// The report's line for the title's `Sleep` calls.
