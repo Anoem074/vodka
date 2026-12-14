@@ -2452,6 +2452,26 @@ mod copy_source_layout_tests {
     }
 
     #[test]
+    fn b580_uav_producer_then_copy_preserves_unrelated_slices_and_planes() {
+        let shape = [3, 2, 2];
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            ([0, 3, 1, 1, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([4, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        for i in 0..12 {
+            let layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, i).unwrap();
+            let expected = match i {
+                3 | 5 => LAYOUT_UNORDERED_ACCESS,
+                4 => LAYOUT_COPY_SOURCE,
+                _ => LAYOUT_SHADER_RESOURCE,
+            };
+            assert_eq!(layout, expected);
+            assert_eq!(holds(layout, ACCESS_COPY_SOURCE), i == 4);
+        }
+    }
+
+    #[test]
     fn compute_barrier_sanitization_avoids_invalid_combinations() {
         // Global barrier with graphics-only access (RENDER_TARGET=0x8) must not turn
         // into ACCESS_COMMON paired with COMPUTE_SHADING.
