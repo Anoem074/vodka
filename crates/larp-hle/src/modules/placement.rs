@@ -549,7 +549,10 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     // (efficiency class, the core's processors)
-    let found = classed_cores()?;
+    select_title_cores(&classed_cores()?)
+}
+
+fn select_title_cores(found: &[(u8, u64)]) -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     // On a host with two kinds of core, the faster kind (the higher class).
     let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
     let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
@@ -745,6 +748,20 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn zen3_single_ccd_does_not_count_smt_siblings_as_extra_cores() {
+        let cores: Vec<_> = (0..8).map(|i| (0, 3_u64 << (2 * i))).collect();
+        assert!(matches!(super::select_title_cores(&cores), Err(super::NoCores::Few(8))));
+        let all = cores.iter().fold(0, |mask, &(_, processors)| mask | processors);
+        assert_eq!(all, 0xffff);
+        assert_eq!(largest_cache_mask(&[(32 << 20, all)], all), all);
+        assert_eq!(super::spare_cores(all, all), 0);
+        // Positive control: enough physical cores, presented in reverse order.
+        let many: Vec<_> = (0..CONSOLE_PROCESSORS).rev().map(|i| (0, 3_u64 << (2 * i))).collect();
+        let Ok(chosen) = super::select_title_cores(&many) else { panic!("eligible physical cores rejected") };
+        assert_eq!(chosen, std::array::from_fn(|i| 3_u64 << (2 * i)));
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
