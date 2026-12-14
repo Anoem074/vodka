@@ -1376,6 +1376,13 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+            } else if module == "igd12um64xe2.dll" {
+                let location = site
+                    .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
+                    .unwrap_or_default();
+                format!(
+                    "Crash (0xC0000005 in the Intel D3D12 driver{location}). The faulting module is identified, but the log does not show which command or resource triggered it. Include crashes.log and launcher.log when reporting."
+                )
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
@@ -1895,6 +1902,25 @@ mod tests {
         ] {
             assert!(!diagnose_run(Kind::Shaders, code, None, unrelated).contains("AMD"));
         }
+    }
+
+    #[test]
+    fn intel_d3d12_access_violation_does_not_suggest_nvidia_mfg_or_pagefile_changes() {
+        let code = Some(0xC000_0005_u32 as i32);
+        let tail = "larp: unhandled exception 0xc0000005 at igd12um64xe2.dll+0xf2adf (read 0x20: nothing mapped there)";
+        let message = diagnose_run(Kind::Play, code, None, tail);
+        assert!(
+            message.contains("Intel D3D12 driver at igd12um64xe2.dll+0xf2adf"),
+            "{message}"
+        );
+        assert!(
+            message.contains("does not show which command or resource triggered it"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("MFG") && !message.contains("pagefile"),
+            "{message}"
+        );
     }
 
     #[test]
