@@ -3904,6 +3904,12 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
+        if p.mesh && crate::mesh_rest::enabled() {
+            // Resource preparation can record copies or barriers and rest the
+            // pipeline. Bind the real mesh PSO after that work.
+            self.rested(list);
+            self.bind_pipeline(list, p, false);
+        }
         true
     }
 
@@ -4054,14 +4060,56 @@ impl State {
         }
     }
 
-    /// Invalidates cached pipeline and root state after the Intel rest PSO
-    /// replaced a mesh PSO on this list.
+    fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
+        let l = &list.list;
+        // By host object: a title pipeline released and another made at its
+        // address is another host pipeline (the list keeps the old one).
+        if self.host_pipeline != p.pso.as_raw() as usize {
+            let list_id = list.id();
+            if self.kept_list != list_id {
+                self.kept_list = list_id;
+                self.kept_ptrs.clear();
+                self.noted_pipelines.clear();
+                self.kept_unk.clear();
+            }
+            // SAFETY: an open list and a live pipeline.
+            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
+            if let Some(trace) = &p.bind_trace {
+                let (bind, elapsed_us) = trace.measure(set_pipeline);
+                if elapsed_us >= trace.threshold_us {
+                    tracing::info!(
+                        elapsed_us,
+                        bind,
+                        kind = if compute { "compute" } else { "graphics" },
+                        prewarmed = trace.prewarmed,
+                        list = list_id,
+                        pso = format_args!("{:p}", p.pso.as_raw()),
+                        blob = %trace.blob,
+                        shaders = %p.name,
+                        "PSO bind: SetPipelineState"
+                    );
+                }
+            } else {
+                set_pipeline();
+            }
+            self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
+            if self.noted_pipelines.insert(self.host_pipeline) {
+                list.used_pipeline(&p.name);
+            }
+            // The title may release the pipeline before it submits the list.
+            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+        }
+    }
+
+    /// The rest PSO changes pipeline state without touching root arguments.
     fn rested(&mut self, list: &HostList) {
         let rests = list.rests();
         if self.host_rests != rests {
             self.host_rests = rests;
             self.host_pipeline = 0;
-            self.host_roots[0] = 0;
         }
     }
 
@@ -4141,45 +4189,8 @@ impl State {
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
         }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
-            // SAFETY: an open list and a live pipeline.
-            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
-            if let Some(trace) = &p.bind_trace {
-                let (bind, elapsed_us) = trace.measure(set_pipeline);
-                if elapsed_us >= trace.threshold_us {
-                    tracing::info!(
-                        elapsed_us,
-                        bind,
-                        kind = if compute { "compute" } else { "graphics" },
-                        prewarmed = trace.prewarmed,
-                        list = list_id,
-                        pso = format_args!("{:p}", p.pso.as_raw()),
-                        blob = %trace.blob,
-                        shaders = %p.name,
-                        "PSO bind: SetPipelineState"
-                    );
-                }
-            } else {
-                set_pipeline();
-            }
-            self.host_pipeline = p.pso.as_raw() as usize;
-            if p.mesh {
-                list.mesh_bound();
-            }
-            if self.noted_pipelines.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
-            }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+        if !p.mesh || !crate::mesh_rest::enabled() {
+            self.bind_pipeline(list, p, compute);
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.

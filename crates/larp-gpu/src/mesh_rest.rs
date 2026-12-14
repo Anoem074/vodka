@@ -49,7 +49,6 @@ float4 vs(uint id : SV_VertexID) : SV_Position { return float4(2, 2, 2, 1); }
 "#;
 
 pub(crate) struct Rest {
-    root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
 
@@ -117,7 +116,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
             ..Default::default()
         };
         let pso = device.CreateGraphicsPipelineState(&desc)?;
-        Ok(Rest { root, pso })
+        Ok(Rest { pso })
     }
 }
 
@@ -126,11 +125,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         return false;
     }
     let Some(rest) = rest() else { return false };
-    // SAFETY: the host list is open and both retained D3D12 objects are live.
-    unsafe {
-        list.SetGraphicsRootSignature(&rest.root);
-        list.SetPipelineState(&rest.pso);
-    }
+    // Changing the PSO does not change the root signature. Keep the title's
+    // graphics root and its arguments intact, including during resource prep.
+    // SAFETY: the list is open and the cached PSO is live. We never draw with it.
+    unsafe { list.SetPipelineState(&rest.pso) };
     true
 }
 
@@ -163,7 +161,7 @@ fn arc_mesh_rest_then_copy_readback_matches_cpu() -> windows::core::Result<()> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::Interface;
 
     const BYTES: u64 = 512;
@@ -173,7 +171,7 @@ fn arc_mesh_rest_then_copy_readback_matches_cpu() -> windows::core::Result<()> {
         0x8086,
         "run only on Intel Arc"
     );
-    assert!(enabled(), "the Intel mesh-rest workaround must be active");
+    let with_rest = enabled();
     let device = &host.device;
 
     // Compile a tiny, legal synthetic mesh shader. This test never loads a
@@ -204,12 +202,14 @@ fn arc_mesh_rest_then_copy_readback_matches_cpu() -> windows::core::Result<()> {
     std::fs::write(
         &source_path,
         r#"
+cbuffer Params : register(b0) { uint value; }
 struct VertexOut { float4 position : SV_Position; };
+[RootSignature("RootConstants(num32BitConstants=1,b0)")]
 [outputtopology("triangle")]
 [numthreads(1, 1, 1)]
 void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]) {
     SetMeshOutputCounts(3, 1);
-    vertices_out[0].position = float4(2, 2, 2, 1);
+    vertices_out[0].position = float4(2 + value, 2, 2, 1);
     vertices_out[1].position = float4(3, 2, 2, 1);
     vertices_out[2].position = float4(2, 3, 2, 1);
     triangles[0] = uint3(0, 1, 2);
@@ -246,11 +246,11 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
         formats: Sub<D3D12_RT_FORMAT_ARRAY>,
         samples: Sub<DXGI_SAMPLE_DESC>,
     }
-    let rest = rest().expect("mesh-rest graphics PSO");
+    let mesh_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &mesh_dxil)? };
     let mut stream = MeshStream {
         root: Sub(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
-            rest.root.as_raw(),
+            mesh_root.as_raw(),
         ),
         ms: Sub(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
@@ -374,6 +374,7 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
         resource.expect("created synthetic buffer")
     };
     let upload = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let arguments = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     let readback = make_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     let expected: Vec<u8> = (0..BYTES as usize)
         .map(|i| (i * 29 + (i >> 2) + 17) as u8)
@@ -384,15 +385,35 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
         upload.Map(0, None, Some(&mut mapped))?;
         std::ptr::copy_nonoverlapping(expected.as_ptr(), mapped.cast::<u8>(), expected.len());
         upload.Unmap(0, None);
+        arguments.Map(0, None, Some(&mut mapped))?;
+        std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), mapped.cast::<u32>(), 3);
+        arguments.Unmap(0, None);
     }
+    let argument_type = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+        ..Default::default()
+    };
+    let signature_desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: 12,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &argument_type,
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: the signature only reads one mesh dispatch argument.
+    unsafe {
+        device.CreateCommandSignature(&signature_desc, None::<&ID3D12RootSignature>, &mut signature)?;
+    }
+    let signature = signature.expect("mesh indirect signature");
 
     let list = host
         .new_closed_list_for(false)
         .expect("closed direct host list");
     list.reset();
-    // SAFETY: the command list is open and both empty-root mesh PSO objects are live.
+    // SAFETY: the list is open and the mesh root and pipeline are live.
     unsafe {
-        list.list.SetGraphicsRootSignature(&rest.root);
+        list.list.SetGraphicsRootSignature(&mesh_root);
+        list.list.SetGraphicsRoot32BitConstant(0, 0, 0);
         list.list.SetPipelineState(&mesh_pso);
     }
     list.mesh_bound();
@@ -402,11 +423,21 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
     list.note_gpu_work(); // records the rest PSO before the following non-mesh copy
     assert_eq!(
         list.rests(),
-        1,
-        "mesh state must transition to the rest pipeline"
+        u64::from(with_rest),
+        "only the enabled case should transition to the rest pipeline"
     );
     // SAFETY: upload/readback buffers and the full copy range are valid.
     unsafe { list.list.CopyBufferRegion(&readback, 0, &upload, 0, BYTES) };
+    // Update the graphics root argument after an internal copy and before
+    // resuming mesh work, without resetting the root signature.
+    unsafe {
+        let value = 1u32;
+        list.list.SetGraphicsRoot32BitConstants(0, 1, std::ptr::from_ref(&value).cast(), 0);
+        list.list.SetPipelineState(&mesh_pso);
+        list.mesh_bound();
+        list.note_mesh_gpu_work();
+        list.list.ExecuteIndirect(&signature, 1, &arguments, 0, None::<&ID3D12Resource>, 0);
+    }
     list.close();
 
     // SAFETY: a direct queue can execute the closed direct list.
@@ -426,7 +457,8 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
         queue.ExecuteCommandLists(&submitted);
         queue.Signal(&fence, 1)?;
         fence.SetEventOnCompletion(1, event)?;
-        assert_eq!(WaitForSingleObject(event, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0);
+        device.GetDeviceRemovedReason()?;
     }
     let _ = unsafe { CloseHandle(event) };
 
@@ -446,5 +478,6 @@ void main(out vertices VertexOut vertices_out[3], out indices uint3 triangles[1]
         readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
     }
     assert_eq!(actual, expected);
+    eprintln!("mesh-rest enabled={with_rest}: direct mesh, copy, root constants, indirect mesh and readback passed");
     Ok(())
 }
