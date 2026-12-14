@@ -1964,6 +1964,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
+        // Publish the entry and counters before waking eligible workers.
+        // The awakened worker can acquire QUEUE immediately.
+        drop(queue);
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
@@ -1973,11 +1976,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// How many pipeline workers may run concurrently during active gameplay
 /// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+fn background_limit(logical: usize) -> usize {
+    (logical / 6).clamp(1, 3)
+}
+
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = background_limit(logical);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2003,9 +2010,9 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 }
 
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if leaves(worker, steady, startup_active()) {
             queue.done(worker);
@@ -2738,6 +2745,15 @@ mod tests {
         assert_eq!(queue.push(&p, REQUESTED), Some(true));
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn background_cap_leaves_a_requested_lane_on_sixteen_threads() {
+        assert_eq!(super::background_limit(1), 1);
+        assert_eq!(super::background_limit(16), 2);
+        assert_eq!(super::background_limit(128), 3);
+        assert!(matches!(super::Work::for_worker(2, 2, 3, false), super::Work::Requested));
+        assert!(matches!(super::Work::for_worker(3, 2, 3, false), super::Work::Parked));
     }
 
     #[test]
