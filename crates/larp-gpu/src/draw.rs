@@ -5090,6 +5090,9 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
+        if p.mesh {
+            list.flush_pending_barriers();
+        }
         if p.mesh && crate::mesh_rest::enabled() {
             // Resource preparation can record copies or barriers and rest the
             // pipeline. Bind the real mesh PSO after that work.

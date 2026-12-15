@@ -12866,6 +12866,7 @@ impl HostList {
     ) {
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.try_merge(globals, textures) {
+            self.leave_mesh();
             pending.record(&self.list7);
             pending.clear();
             let _ = pending.try_merge(globals, textures);
@@ -12888,6 +12889,7 @@ impl HostList {
         if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             return;
         }
+        self.leave_mesh();
         // As on a merge conflict, record synchronously while this list
         // owns the batch. Keep both Vec allocations for its next barrier.
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
@@ -12921,6 +12923,9 @@ impl HostList {
         let next = work_after_command(work, || false);
         if next != work {
             self.gpu_work.store(next, Ordering::Relaxed);
+            if work == GPU_TWIN_SYNCED && self.has_dirty(DIRTY_SYNCED_TWIN) {
+                self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
         }
     }
 

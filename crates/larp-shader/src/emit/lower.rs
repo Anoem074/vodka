@@ -19570,6 +19570,44 @@ pub(super) mod int_image_load_tests {
         }
         let output = output.expect("UAV output resource");
 
+        // Host root signatures use a descriptor table for low-numbered UAVs.
+        // Bind one raw view per dispatch, each pointing to a distinct word.
+        let uav_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.expect("create synthetic UAV descriptor heap");
+        let increment = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+        let cpu = unsafe { uav_heap.GetCPUDescriptorHandleForHeapStart() };
+        let gpu = unsafe { uav_heap.GetGPUDescriptorHandleForHeapStart() };
+        for word in 0..2 {
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: word * u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT / 4),
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: the raw view covers one word of the live output buffer.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &output, None::<&ID3D12Resource>, Some(&view),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + word as usize * increment as usize },
+                );
+                device.GetDeviceRemovedReason().expect("create synthetic raw UAV");
+            }
+        }
+
         let readback_heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -19637,6 +19675,7 @@ pub(super) mod int_image_load_tests {
         .expect("command list");
         let constants = [2.0f32.to_bits(), 2.0f32.to_bits(), 1.25f32.to_bits(), 3.5f32.to_bits()];
         unsafe {
+            list.SetDescriptorHeaps(&[Some(uav_heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetComputeRoot32BitConstants(
                 0,
@@ -19644,7 +19683,7 @@ pub(super) mod int_image_load_tests {
                 constants.as_ptr().cast(),
                 0,
             );
-            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(1, gpu);
             list.SetPipelineState(&pso);
             list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.Dispatch(1, 1, 1);
@@ -19655,7 +19694,9 @@ pub(super) mod int_image_load_tests {
                 unequal_constants.as_ptr().cast(),
                 0,
             );
-            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress() + 4);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu.ptr + u64::from(increment),
+            });
             list.Dispatch(1, 1, 1);
             list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -19670,7 +19711,8 @@ pub(super) mod int_image_load_tests {
                 },
                 ..Default::default()
             }]);
-            list.CopyBufferRegion(&readback, 0, &output, 0, 8);
+            list.CopyBufferRegion(&readback, 0, &output, 0, 4);
+            list.CopyBufferRegion(&readback, 4, &output, u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT), 4);
             list.ResolveQueryData(
                 &query_heap,
                 D3D12_QUERY_TYPE_TIMESTAMP,

@@ -1,6 +1,7 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "This XeSS runtime supports up to {0}×.": "この XeSS ランタイムは最大 {0}× に対応しています。",
   "Apply FSR preset": "FSR プリセットを適用",
   "Check setup again after changing the runner or paths.": "互換レイヤーやパスを変更したら、セットアップをもう一度確認してください。",
   "Check the runner in System before playing.": "プレイする前に「システム」で互換レイヤーを確認してください。",
