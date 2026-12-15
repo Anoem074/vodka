@@ -1562,7 +1562,7 @@ export default {
   "{0}/{1} runtimes verified": "已驗證 {0}/{1} 項執行環境",
   "−1 Level": "降低 1 級",
   "−2 Levels": "降低 2 級",
-  "This XeSS runtime supports up to {0}×.": "此 XeSS 執行階段最高支援 {0}×。"
+  "This XeSS runtime supports up to {0}×.": "此 XeSS 執行階段最高支援 {0}×。",
   "About {0} left": "預估還需 {0}",
   "Crowds and traffic {0}": "行人與車流密度 {0}",
   "Custom mix": "自訂",

@@ -1171,17 +1171,28 @@ mod tests {
     #[test]
     #[ignore = "requires a physical AMD D3D12 adapter"]
     fn amd_hardware_clamp_readback() -> windows::core::Result<()> {
-        let device = crate::host::amd_test_device()?;
-        let (records, words) = amd_readback::<{ SPLIT as usize }>(&device, 345_600, 0)?;
+        check_clamp_readback(crate::host::amd_test_device()?)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a physical Intel Battlemage adapter, synthetic buffers only"]
+    fn battlemage_indirect_readback() -> windows::core::Result<()> {
+        check_clamp_readback(crate::host::intel_battlemage_test_device()?)
+    }
+
+    #[cfg(windows)]
+    fn check_clamp_readback(device: ID3D12Device) -> windows::core::Result<()> {
+        let (records, words) = clamp_readback::<{ SPLIT as usize }>(&device, 345_600, 0)?;
         assert_eq!(records, [PART, PART, PART, PART, PART, 17_925].map(|x| [x, 1, 1]));
         assert_eq!(words[0], 345_600 * 64);
         assert_eq!(words[5], 0);
 
-        let (records, words) = amd_readback::<4>(&device, 2 * PART + 7, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, 2 * PART + 7, 0)?;
         assert_eq!(records, [[PART, 1, 1], [PART, 1, 1], [7, 1, 1], [0, 1, 1]]);
         assert_eq!(words[0], (2 * PART + 7) * 64);
 
-        let (records, words) = amd_readback::<4>(&device, 230_400, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, 230_400, 0)?;
         assert_eq!(records, [PART, PART, PART, 33_795].map(|x| [x, 1, 1]));
         assert_eq!(words[0], 230_400 * 64);
         assert_eq!(words[5], 0);
@@ -1189,18 +1200,18 @@ mod tests {
         // Compare the same 480 x 136 full-rate request with #904's eight
         // parts, on isolated buffers only. Never execute the generated work.
         let groups = 480 * 136 * 8;
-        let (records, words) = amd_readback::<4>(&device, groups, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, groups, 0)?;
         assert_eq!(records, [PART, 0, 0, 0].map(|x| [x, 1, 1]));
         assert_eq!(words[0], PART * 64);
         assert_eq!(words[5], 1);
 
         let cost = groups * 64;
-        let (records, words) = amd_readback::<8>(&device, groups, BUDGET - cost)?;
+        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost)?;
         assert_eq!(records, [PART, PART, PART, PART, PART, PART, PART, 63_495].map(|x| [x, 1, 1]));
         assert_eq!(words[0], BUDGET);
         assert_eq!(words[5], 0);
 
-        let (records, words) = amd_readback::<8>(&device, groups, BUDGET - cost + 1)?;
+        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost + 1)?;
         assert_eq!(records, [[0; 3]; 8]);
         assert_eq!(words[0], BUDGET);
         assert_eq!(words[5], 1);
@@ -1208,7 +1219,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn amd_readback<const N: usize>(
+    fn clamp_readback<const N: usize>(
         device: &ID3D12Device,
         groups: u32,
         spent: u32,

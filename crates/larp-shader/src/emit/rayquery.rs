@@ -77,6 +77,44 @@ pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
     s.m.select(c, non_positive, zero_bits, bits)
 }
 
+// Return the raw geometry index for diagnostics before packing the guest
+// field. Reading the same query twice in the same block is unnecessary.
+pub(super) fn query_fields(s: &mut super::Shader, c: usize, rq: V, committed: bool) -> ([V; 5], V) {
+    // Instance ID, contribution, instance index, geometry index, primitive index.
+    let ops = if committed { [208, 215, 207, 209, 210] } else { [202, 214, 201, 203, 204] };
+    let mut fields = ops.map(|op| s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, s.t.i32, op, &[rq]));
+    let geometry = fields[3];
+    let eight = s.m.i32(8);
+    fields[3] = s.m.bin(c, Bin::Shl, geometry, eight);
+    (fields, geometry)
+}
+
+fn trace_args(head: [V; 4], origin: [V; 3], tmin: V, direction: [V; 3], tmax: V) -> [V; 12] {
+    let [rq, handle, flags, mask] = head;
+    let [ox, oy, oz] = origin;
+    let [dx, dy, dz] = direction;
+    [rq, handle, flags, mask, ox, oy, oz, tmin, dx, dy, dz, tmax]
+}
+
+#[test]
+fn ray_field_reads_keep_trace_operand_order() {
+    let inputs: [V; 12] = std::array::from_fn(|i| V::Inst(i as u32));
+    let [a,b,c,d,e,f,g,h,i,j,k,l] = inputs;
+    assert_eq!(trace_args([a,b,c,d], [e,f,g], h, [i,j,k], l), inputs);
+}
+
+// LLVM fcmp ord checks *both* operands. Pair coordinates, keeping the
+// interval test separate so its signed-zero and subnormal rules stay intact.
+pub(super) fn ordered_coordinates(
+    s: &mut super::Shader, c: usize, mut valid: V, origin: [V; 3], direction: [V; 3],
+) -> V {
+    for (a, b) in origin.into_iter().zip(direction) {
+        let ordered = s.m.cmp(c, pred::ORD, a, b);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    valid
+}
+
 impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
@@ -140,11 +178,7 @@ impl<'a> Lower<'a> {
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
+        let args = trace_args([rq, handle, flags, mask], origin, tmin, direction, tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
@@ -181,10 +215,10 @@ impl<'a> Lower<'a> {
         let (slot, dword) = self.rtas_view(site.view)?;
         self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
         let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
-        let mut bits = Vec::with_capacity(8);
-        for &r in &site.ray {
+        let mut bits = [handle; 8];
+        for (i, &r) in site.ray.iter().enumerate() {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
-            bits.push(self.i32_of(v)?);
+            bits[i] = self.i32_of(v)?;
         }
         let tmin_bits = match site.tmin {
             Tmin::Const(f) => self.s.m.i32(if f <= 0.0 { 0 } else { f.to_bits() }),
@@ -194,8 +228,8 @@ impl<'a> Lower<'a> {
                 clamp_tmin(&mut self.s, self.cur, bits)
             }
         };
-        bits.push(tmin_bits);
-        let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
+        bits[7] = tmin_bits;
+        let x = bits.map(|b| self.as_float(b));
         Ok(Ray {
             handle,
             tmax: x[0],
@@ -217,12 +251,8 @@ impl<'a> Lower<'a> {
         let hi = self.order_key(tmax);
         let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
         let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
-        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
+        let valid = self.s.m.bin(c, Bin::And, ordered, in_order);
+        ordered_coordinates(&mut self.s, c, valid, origin, direction)
     }
 
     /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): -0 becomes +0, a
@@ -278,11 +308,7 @@ impl<'a> Lower<'a> {
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
+        let args = trace_args([rq, handle, flags, mask], origin, tmin, direction, tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         if sites::counted() {
             self.body_count(trace, s, 0);
@@ -326,27 +352,6 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.cast(join, Cast::ZExt, phi, i32t);
         self.write_placed(inst, s.proceed(), flag, None);
         Ok(())
-    }
-
-    /// The field registers' values from the query's getters (`committed`: the committed
-    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
-        let i32t = self.s.t.i32;
-        // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
-        // InstanceIndex, GeometryIndex, PrimitiveIndex)
-        let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
-        let mut out = Vec::with_capacity(ops.len());
-        for (slot, &(candidate, commit)) in ops.iter().enumerate() {
-            let op = if committed { commit } else { candidate };
-            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
-            if slot == 3 {
-                // (the geometry's word holds its index from bit 8)
-                let eight = self.s.m.i32(8);
-                v = self.s.m.bin(c, Bin::Shl, v, eight);
-            }
-            out.push(v);
-        }
-        out
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
@@ -398,7 +403,7 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+        for (reg, v) in s.candidate_fields().into_iter().zip(query_fields(&mut self.s, c, rq, false).0) {
             regs.push(reg);
             values.push((v, zero));
         }
@@ -462,9 +467,7 @@ impl<'a> Lower<'a> {
         let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let (fields, geometry) = query_fields(&mut self.s, d, rq, true);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
         let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));

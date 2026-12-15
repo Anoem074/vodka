@@ -1,0 +1,51 @@
+{
+  "profile": "series-x",
+  "output": [
+    1920,
+    1080
+  ],
+  "requiredInternal": [
+    1920,
+    1080
+  ],
+  "settings": {
+    "upscaler": "xess",
+    "upscaler_mode": "native",
+    "frame_generation": "off"
+  },
+  "environment": {
+    "LARP_XESS_FG": "0",
+    "LARP_ASYNC_COMPUTE": "1",
+    "LARP_SUBRENDER_WORKERS": "8",
+    "LARP_IN_WORLD_PIPELINE_WORKERS": "2"
+  },
+  "cases": {
+    "baseline": {},
+    "record5": {
+      "LARP_SUBRENDER_WORKERS": "5"
+    },
+    "record6": {
+      "LARP_SUBRENDER_WORKERS": "6"
+    },
+    "record7": {
+      "LARP_SUBRENDER_WORKERS": "7"
+    },
+    "background1": {
+      "LARP_IN_WORLD_PIPELINE_WORKERS": "1"
+    },
+    "background3": {
+      "LARP_IN_WORLD_PIPELINE_WORKERS": "3"
+    },
+    "asyncOff": {
+      "LARP_ASYNC_COMPUTE": "0"
+    }
+  },
+  "routes": [
+    "city",
+    "traversal",
+    "interior"
+  ],
+  "warmupSeconds": 30,
+  "durationSeconds": 120,
+  "pairs": 5
+}

@@ -25,18 +25,15 @@ extern "system" fn timed_Sleep(_ms: u32) {
 extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
-    let place = runtime::main_image()
-        .and_then(|base| caller.checked_sub(base))
-        .unwrap_or(0);
+    let place = || runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
     // SAFETY: plain wait.
     let sleep = || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
-    larp_gpu::framewaits::title_sleep(place, ms, || {
-        if TIMED {
-            workers::timed_sleep(place, ms, sleep);
-        } else {
-            sleep();
-        }
-    });
+    if TIMED {
+        let place = place();
+        larp_gpu::framewaits::title_sleep(place, ms, || workers::timed_sleep(place, ms, sleep));
+    } else {
+        larp_gpu::framewaits::title_sleep_from(place, ms, sleep);
+    }
 }
 
 pub(crate) fn module() -> HleModule {

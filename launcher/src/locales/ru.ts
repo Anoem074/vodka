@@ -1577,7 +1577,7 @@ export default {
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
   "−2 Levels": "−2 уровня",
-  "This XeSS runtime supports up to {0}×.": "Эта среда XeSS поддерживает до {0}×."
+  "This XeSS runtime supports up to {0}×.": "Эта среда XeSS поддерживает до {0}×.",
   "About {0} left": "Осталось около {0}",
   "Crowds and traffic {0}": "Пешеходы и транспорт: {0}",
   "Custom mix": "Свой вариант",

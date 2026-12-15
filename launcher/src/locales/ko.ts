@@ -1538,7 +1538,7 @@ export default {
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
   "−2 Levels": "−2단계",
-  "This XeSS runtime supports up to {0}×.": "이 XeSS 런타임은 최대 {0}×까지 지원합니다."
+  "This XeSS runtime supports up to {0}×.": "이 XeSS 런타임은 최대 {0}×까지 지원합니다.",
   "About {0} left": "약 {0} 남음",
   "Crowds and traffic {0}": "군중 및 교통 밀도 {0}",
   "Custom mix": "사용자 지정",

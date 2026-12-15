@@ -1324,7 +1324,7 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
   "−2 Levels": "−2 seviye",
-  "This XeSS runtime supports up to {0}×.": "Bu XeSS çalışma zamanı en fazla {0}× destekler."
+  "This XeSS runtime supports up to {0}×.": "Bu XeSS çalışma zamanı en fazla {0}× destekler.",
   "About {0} left": "Yaklaşık {0} kaldı",
   "Crowds and traffic {0}": "Kalabalık ve trafik: {0}",
   "Custom mix": "Özel",

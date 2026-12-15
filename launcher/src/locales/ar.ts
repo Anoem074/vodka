@@ -1324,7 +1324,7 @@ export default {
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
   "−2 Levels": "خفض مستويين",
-  "This XeSS runtime supports up to {0}×.": "يدعم وقت تشغيل XeSS هذا حتى {0}×."
+  "This XeSS runtime supports up to {0}×.": "يدعم وقت تشغيل XeSS هذا حتى {0}×.",
   "About {0} left": "المتبقي نحو {0}",
   "Crowds and traffic {0}": "الحشود وحركة المرور: {0}",
   "Custom mix": "إعداد مخصّص",

@@ -3584,17 +3584,10 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         });
         match l.readback.for_parts(&plan.parts).map_err(missing)? {
             Readback::Upload(u, _) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        return Err(missing(sub));
-                    };
-                    at.push((sub, f));
-                }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                let mut plan = plan;
+                use_upload_offsets(&mut plan.parts, &u.copies).map_err(missing)?;
+                // SAFETY: the upload buffer stays mapped under the handles lock.
+                let bytes = unsafe { tight(u.base, &plan.parts, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
                 Ok(Got::Image(plan.image(bytes)))
             }
@@ -3778,6 +3771,35 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         height: (d.Height >> host_level).max(1),
         depth,
     })
+}
+
+fn use_upload_offsets(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_plan_packs_out_of_order_padded_slices_and_rejects_missing_parts() {
+    let part = |id, offset, depth| {
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        f.Offset = offset;
+        f.Footprint.RowPitch = 4;
+        f.Footprint.Depth = depth;
+        (id, f)
+    };
+    let copies = [part(3, 0, 1), part(7, 8, 2)];
+    let mut parts = [part(7, 0, 0), part(3, 0, 0)];
+    use_upload_offsets(&mut parts, &copies).unwrap();
+    let data: [u8; 24] = std::array::from_fn(|i| i as u8);
+    // SAFETY: all six rows are within data, with two padding bytes each.
+    let bytes = unsafe { tight(data.as_ptr(), &parts, 2, 2) };
+    assert_eq!(bytes, [8, 9, 12, 13, 16, 17, 20, 21, 0, 1, 4, 5]);
+    assert_eq!(use_upload_offsets(&mut parts, &copies[1..]), Err(3));
 }
 
 /// The pieces `parts` (footprints from `base`) as one plain image: per

@@ -1324,7 +1324,7 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} runtime verificati",
   "−1 Level": "−1 livello",
   "−2 Levels": "−2 livelli",
-  "This XeSS runtime supports up to {0}×.": "Questo runtime XeSS supporta fino a {0}×."
+  "This XeSS runtime supports up to {0}×.": "Questo runtime XeSS supporta fino a {0}×.",
   "About {0} left": "Ancora circa {0}",
   "Crowds and traffic {0}": "Pedoni e traffico: {0}",
   "Custom mix": "Personalizzato",
