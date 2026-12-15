@@ -10475,7 +10475,8 @@ impl Host {
                 .collect();
             if !flights.is_empty() {
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    tracing::error!(reason = %reason, "D3D12 device removal reason");
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -11177,6 +11178,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        let limit = crate::arc_trace::list_limit().min(LATE_MOST);
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -11216,14 +11218,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -12147,7 +12149,8 @@ impl Host {
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
         // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            tracing::error!(reason = %reason, "D3D12 device removal reason");
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -12235,6 +12238,7 @@ impl Host {
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        crate::arc_trace::dump(runs);
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { DRED_OFF.to_owned() };
@@ -15107,12 +15111,13 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}; list_id={}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
                 k + 1,
-                f.order.len()
+                f.order.len(),
+                list.id()
             );
             #[cfg(feature = "diagnostics")]
             if i < noted {

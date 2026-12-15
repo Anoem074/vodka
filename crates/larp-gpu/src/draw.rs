@@ -34,6 +34,10 @@ mod water;
 /// instead drop the bind so the next draw can retry it.
 type Lookup<T> = Result<Option<T>, UploadUnavailable>;
 
+fn trace_label(trace: Option<u64>) -> String {
+    trace.map_or_else(String::new, |id| format!(" trace={id}"))
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -6663,10 +6667,13 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        let traced = self.trace_compute(list, p, || {
+            format!("direct host_groups={:?} requested={asked:?} counted_threads={threads}", [x, y, z])
+        });
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}{}", trace_label(traced)), true));
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("dispatch"));
+        list.note_program(|| self.program_text(&format!("dispatch{}", trace_label(traced))));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_gpu_commands(|| {
@@ -7126,6 +7133,67 @@ impl State {
             }
         }
         (notes, views)
+    }
+
+    /// Snapshot title descriptor records and the arguments bound on the host
+    /// list. Records can be patched later, so this is not GPU-time readback.
+    fn trace_compute(&self, list: &HostList, p: &HostPipeline, what: impl FnOnce() -> String) -> Option<u64> {
+        use std::fmt::Write;
+        let stage = p.stages.first()?;
+        let hash = stage.shader.hash.as_str();
+        if !crate::arc_trace::selected(hash) {
+            return None;
+        }
+        let barrier = crate::arc_trace::extra_barrier();
+        if barrier {
+            crate::barriers::order_traced_compute(list);
+        }
+        let mut text = format!("shader={hash} {} compute_queue_list={} extra_order={barrier} held_resources={} view_heap={:#x}",
+            what(), list.compute, self.held.len(), self.heaps[0]);
+        let roots = self.roots_ref(true);
+        for (index, arg) in roots.iter().enumerate() {
+            let host = self.sent.had[1].get(index).filter(|had| had.kind != 0).map(|had| (had.kind, had.value));
+            match arg {
+                Root::View(address, size) => {
+                    let _ = write!(text, "\nlist_id={} shader={hash} root={index} addr={address:#x} bytes={size:#x} host_arg={host:x?}", list.id());
+                }
+                Root::Table(table) => {
+                    let _ = write!(text, "\nlist_id={} shader={hash} root={index} title_table={table:#x} host_arg={host:x?}", list.id());
+                }
+                _ => {}
+            }
+        }
+        let mut views = stage.translated().used.iter()
+            .filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler);
+        for u in views.by_ref().take(32) {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
+            let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { continue };
+            let record = crate::descriptor::record_from_words(crate::descriptor::record_words(handle));
+            let _ = write!(text, "\nlist_id={} shader={hash} table={}:{} view_kind={:?} handle={handle:#x}",
+                list.id(), u.slot, u.table_offset_dwords, u.kind);
+            match record {
+                Some(crate::descriptor::DecodedRecord::Constant(address, bytes)) => {
+                    let _ = write!(text, " cbv={address:#x}+{bytes:#x}");
+                }
+                Some(crate::descriptor::DecodedRecord::Staged(record)) => {
+                    let view = crate::descriptor::view_of_record(&record);
+                    let _ = write!(text, " slot={} generation={:#x} carried={:x?} view={view:x?}",
+                        record.i, record.generation, record.carried);
+                    if let Some(View::Placed(_, shape, desc)) = view
+                        && shape[0] == 1
+                    {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        let width = u64::from(shape[4]) | u64::from(shape[5]) << 32;
+                        let _ = write!(text, " placed_address={address:#x} declared_width={width:#x}");
+                    }
+                }
+                None => text.push_str(" descriptor_record=absent"),
+            }
+        }
+        if views.next().is_some() {
+            text.push_str("\nmore table entries omitted");
+        }
+        Some(crate::arc_trace::record(list.id(), text))
     }
 
     /// What a draw or dispatch runs, for the device-removed report of a
@@ -10911,12 +10979,22 @@ impl State {
         } else {
             list.note_gpu_work();
         }
+        let traced = self.trace_compute(list, p, || {
+            // SAFETY: these are the same live buffers the command will use.
+            let width = unsafe { bounded.GetDesc().Width };
+            let count_copy = counter.as_ref().map(|(copy, address)| (copy.id(), copy.offset(*address), copy.host_shape().0));
+            format!("indirect kind={kind} max={max} title_stride={stride} host_stride={sig_stride} \
+                args={arguments:#x}+{len:#x} args_buffer_id={} args_span={:x?} args_host_offset={offset:#x} \
+                executed_offset={at:#x} executed_width={width:#x} count={count_copy:x?} clamped={} split={} \
+                record_values=unknown",
+                args.id(), args.span(), clamped.is_some(), parts.is_some())
+        });
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+            self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}{}", trace_label(traced)), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| self.program_text(&format!("indirect{}", trace_label(traced))));
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,

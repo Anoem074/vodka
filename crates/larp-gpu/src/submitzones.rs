@@ -1,5 +1,5 @@
-//! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
+//! The submit path's Tracy zones and optional CPU-stage timings:
+//! the title's queue calls and
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
@@ -13,10 +13,12 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -87,6 +89,50 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static TIMINGS: RefCell<Option<Timings>> = const { RefCell::new(None) };
+}
+
+const STAGES: usize = Place::FrameWait as usize + 1;
+
+struct Timings {
+    place: Place,
+    since: Instant,
+    buckets: [Duration; STAGES],
+}
+
+fn threshold() -> Option<Duration> {
+    static THRESHOLD: OnceLock<Option<Duration>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("LARP_ARC_PREP_TRACE_MS").ok()?.parse::<u64>().ok()
+            .filter(|&n| n != 0).map(Duration::from_millis)
+    })
+}
+
+impl Timings {
+    fn charge(&mut self, now: Instant) {
+        self.buckets[self.place as usize] += now.saturating_duration_since(self.since);
+        self.since = now;
+    }
+
+    fn report(mut self) {
+        self.charge(Instant::now());
+        // Exclude the explicit execution, post-submission and GPU wait stages.
+        let total: Duration = self.buckets[..Place::Execute as usize].iter().sum();
+        if threshold().is_some_and(|minimum| total >= minimum) {
+            let ms = |place: Place| self.buckets[place as usize].as_secs_f64() * 1e3;
+            tracing::warn!(
+                total_ms = total.as_secs_f64() * 1e3,
+                lock_ms = ms(Place::Lock), plan_ms = ms(Place::Plan),
+                blocked_ms = ms(Place::Blocked), sweep_ms = ms(Place::Sweep),
+                begin_ms = ms(Place::Begin), write_watch_ms = ms(Place::AskOnce),
+                deferred_ms = ms(Place::Steps), prelude_ms = ms(Place::Preludes),
+                flush_ms = ms(Place::Flush), snapshots_ms = ms(Place::Snapshots),
+                pieces_ms = ms(Place::PiecesSend), texture_ms = ms(Place::TextureSend),
+                small_uploads_ms = ms(Place::SmallSend), card_before_ms = ms(Place::CardBefore),
+                "Arc diagnostic: slow CPU submission stages"
+            );
+        }
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -114,7 +160,7 @@ fn of(place: Place) -> Zone {
         Place::Sync => at!("submit: waited-for submission"),
         Place::Queue => at!("the title's ExecuteCommandLists"),
         Place::Join => at!("execute_late: join the line"),
-        Place::Most => at!("execute_late: the wait under 256 lists"),
+        Place::Most => at!("execute_late: wait below the outstanding-list limit"),
         Place::Land => at!("land: lists reset"),
         Place::Release => at!("release_held"),
         Place::Present => at!("the title's present"),
@@ -129,30 +175,43 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    timings: Option<Option<Timings>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timings: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timings: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timings = threshold().map(|_| {
+        TIMINGS.with(|t| t.replace(Some(Timings {
+            place: Place::Lock,
+            since: Instant::now(),
+            buckets: [Duration::ZERO; STAGES],
+        })))
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timings };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timings }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timings.take()
+            && let Some(timings) = TIMINGS.with(|t| t.replace(outer))
+        {
+            timings.report();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +226,14 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if threshold().is_some() {
+        TIMINGS.with_borrow_mut(|current| {
+            if let Some(current) = current {
+                current.charge(Instant::now());
+                current.place = place;
+            }
+        });
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +259,22 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_stage_charges_only_its_elapsed_intervals() {
+        let start = Instant::now();
+        let mut timings = Timings { place: Place::Steps, since: start, buckets: [Duration::ZERO; STAGES] };
+        timings.charge(start + Duration::from_millis(100));
+        timings.place = Place::Snapshots;
+        timings.charge(start + Duration::from_millis(350));
+        timings.place = Place::Steps;
+        timings.charge(start + Duration::from_millis(950));
+        assert_eq!(timings.buckets[Place::Steps as usize], Duration::from_millis(700));
+        assert_eq!(timings.buckets[Place::Snapshots as usize], Duration::from_millis(250));
+    }
 }

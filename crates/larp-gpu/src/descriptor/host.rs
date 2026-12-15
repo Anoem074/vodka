@@ -4028,7 +4028,6 @@ fn buffer_uav_inner(
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // SAFETY: a buffer view's union member.
-    #[cfg(feature = "diagnostics")]
     let title = unsafe { desc.Anonymous.Buffer };
     let format = desc.Format;
     // SAFETY: a buffer view's union member.
@@ -4083,6 +4082,13 @@ fn buffer_uav_inner(
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        if raw && count == 0 && crate::arc_trace::enabled() {
+            crate::arc_trace::zero_uav(format!(
+                "buffer_id={} title={address:#x}+{len:#x} host_offset={offset:#x} host_width={width:#x} \
+                 original_first={} original_count={} host_first={first} cpu_slot={:#x} refusal={why}",
+                shadow.id(), title.FirstElement, title.NumElements, at.ptr,
+            ));
+        }
         left_null(why, true, address, len, element, first);
         null_buffer(why);
         once!(

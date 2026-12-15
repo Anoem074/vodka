@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in Arc world-load tracing around the recurring compute sequence, bounded UAV refusal records, a standalone device-removal reason and a CPU submission stage breakdown. Add independent ordering, barrier and queue-depth isolation controls. Explicitly propagate Frame Generation Off into the renderer and verify XeSS FG leaves the standard swap chain active.
 - Keep the source texture of each recorded copyback alive until the GPU submission completes. Remove pending first copybacks before their source enters retirement. Adapted from LarpCity #6889 for VODKA's submission-tail model.
 - Embed a build-specific SHA-256 manifest for the Windows replacement shader pack and check the launcher, renderer and packaged shader bytes before publishing. The v0.7.5 warning came from an older fixed digest and 86 text sidecars with different line endings. The shader code and cache identities are unchanged.
 - Report the installed Intel display driver version for the selected PCI adapter when DXGI does not supply a version.

@@ -404,6 +404,9 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
     if !on() {
+        if crate::arc_trace::enabled() {
+            tracing::info!("Arc diagnostic: XeSS FG off at swap-chain creation; using the plain swap chain");
+        }
         return None;
     }
     let api = api()?;
@@ -745,6 +748,31 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::{commit_if_ok, interpolation_count, Meter};
+
+    #[test]
+    #[ignore = "requires an isolated process with LARP_XESS_FG=0 and a physical B580"]
+    fn battlemage_fg_off_does_not_load_or_create_a_proxy() -> windows::core::Result<()> {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+        assert_eq!(std::env::var("LARP_XESS_FG").as_deref(), Ok("0"));
+        let device = crate::host::intel_battlemage_test_device()?;
+        // SAFETY: factory and direct queue are used only to call the real
+        // swap-chain entry point. Off must return before using the HWND.
+        unsafe {
+            let factory: IDXGIFactory2 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory2(
+                windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0),
+            )?;
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            assert!(!on());
+            assert!(swap_chain(&factory, &device, &queue, HWND::default(), &DXGI_SWAP_CHAIN_DESC1::default()).is_none());
+            assert!(API.get().is_none());
+            assert!(!presents());
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_runtime_calls_do_not_commit_or_invent_pictures() {

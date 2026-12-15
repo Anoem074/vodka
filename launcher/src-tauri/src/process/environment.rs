@@ -309,13 +309,13 @@ pub(super) fn build(
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
-    {
-        match ctx
-            .inherited("LARP_FRAME_GENERATION")
-            .and_then(|s| s.to_str())
-            .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
-        {
+    let frame_generation_override = ctx
+        .inherited("LARP_FRAME_GENERATION")
+        .and_then(|s| s.to_str());
+    let frame_generation = frame_generation_override
+        .or_else(|| saved_settings.get("frame_generation").map(String::as_str));
+    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess") {
+        match frame_generation {
             Some("2x") => Some("2"),
             Some("3x") => Some("3"),
             Some("4x") => Some("4"),
@@ -324,6 +324,12 @@ pub(super) fn build(
     } else {
         None
     };
+    if kind == Kind::Play && frame_generation.is_some_and(|mode| mode.eq_ignore_ascii_case("off")) {
+        child.env("LARP_XESS_FG", "0");
+        if frame_generation_override.is_some() {
+            child.env("LARP_FRAME_GENERATION", "off");
+        }
+    }
     if let Some(mult) = xess_fg_mult {
         if kind == Kind::Play {
             child.env("LARP_XESS_FG", mult);

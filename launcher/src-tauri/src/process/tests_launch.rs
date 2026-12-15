@@ -283,6 +283,19 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
 }
 
 #[test]
+fn play_explicit_frame_generation_off_reaches_the_xess_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg = shader_config(root);
+    let ini = settings::path(&cfg.paths.data_dir);
+    fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    fs::write(ini, b"frame_generator=xess\nframe_generation=off\n").unwrap();
+    let play = prepare_command_for_adapter(&cfg, root, Kind::Play, None).unwrap();
+    assert_eq!(child_env(&play, "LARP_XESS_FG"), Some(std::ffi::OsStr::new("0")));
+    assert!(child_env(&play, "LARP_FRAME_GENERATION").is_none());
+}
+
+#[test]
 fn play_falls_back_only_for_missing_saved_bindings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
