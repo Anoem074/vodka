@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep the source texture of each recorded copyback alive until the GPU submission completes. Remove pending first copybacks before their source enters retirement. Adapted from LarpCity #6889 for VODKA's submission-tail model.
 - Embed a build-specific SHA-256 manifest for the Windows replacement shader pack and check the launcher, renderer and packaged shader bytes before publishing. The v0.7.5 warning came from an older fixed digest and 86 text sidecars with different line endings. The shader code and cache identities are unchanged.
 - Report the installed Intel display driver version for the selected PCI adapter when DXGI does not supply a version.
 

@@ -787,6 +787,99 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a physical Intel Battlemage adapter"]
+    fn battlemage_copyback_retains_source_until_landing() -> windows::core::Result<()> {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let device = crate::host::intel_battlemage_test_device()?;
+        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        // SAFETY: the synthetic resources, lists and their descriptors stay
+        // alive until the fence completes. The readback size covers its one row.
+        unsafe {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture)?;
+            let texture = texture.ok_or_else(windows::core::Error::empty)?;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut size = 0;
+            device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut size));
+            let source = Arc::new(HostTexture::own(texture, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32));
+            let source_lifetime = Arc::downgrade(&source);
+
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut desc = crate::poolheap::buffer_desc(size);
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let mut buffer: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
+            let kept = Arc::new(Kept {
+                case: Case::ReadMap,
+                buffer: buffer.ok_or_else(windows::core::Error::empty)?,
+                data: 0,
+                size,
+                footprint,
+                in_air: Mutex::default(),
+                ran_sent: AtomicU64::default(),
+                #[cfg(feature = "diagnostics")]
+                checked: AtomicU64::default(),
+            });
+            let rtv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })?;
+            let handle = rtv.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&source.texture, None, handle);
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: direct,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            list.ClearRenderTargetView(handle, &[1.0, 0.0, 0.0, 1.0], None);
+            list.ResourceBarrier(&[crate::host::transition(&source.texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let work = vec![(kept.clone(), source)];
+            record(&list, &work);
+            let pending = super::super::recorded(work, 1);
+            assert!(source_lifetime.strong_count() > 0, "queued copy lost its only source");
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, 1)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason()?;
+                assert!(Instant::now() < deadline, "texture copyback fence timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason()?;
+            let mut mapped = std::ptr::null_mut();
+            kept.buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut mapped))?;
+            let pixel = mapped.cast::<[u8; 4]>().read_unaligned();
+            kept.buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert_eq!(pixel, [255, 0, 0, 255]);
+            super::super::ran(pending);
+            assert_eq!(source_lifetime.strong_count(), 0, "landed copy still holds the source");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn readback_includes_owed_copies_and_only_buffered_writes() {
         let buffered = HashMap::from([(7, ())]);
         // A first copy or a retry is due even with no writes in this call.
