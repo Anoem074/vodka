@@ -4,6 +4,7 @@
 
 - Consolidate both Intel Arc branches on upstream v0.7.5. Retain the Intel mesh root transition, allocator leases and ordered list cuts in the new recording model, alongside the XeSS bounds and result checks, cache identity changes and measured shader lowering improvements.
 - Flush coalesced enhanced barriers before the final mesh PSO bind. Update the physical translated-shader fixture to use the descriptor table introduced upstream, with aligned raw UAV views.
+- Use the existing CPU detile and upload route on Arc B580. A two-dispatch GPU detile wave reproduced `DEVICE_HUNG` on driver 32.0.101.9261 even with independent scratch and texture resources and batching disabled. Single-dispatch controls still pass.
 
 - Preserve the graphics root signature during Intel mesh rest and bind the actual mesh PSO after resource preparation. The world-load access violation occurred in the Intel driver during a graphics root-constant write on the indirect recording path. The earlier mesh-rest transition could replace the title's root signature with an empty one during that write's preparation.
 - Diagnose `0xC0000005` faults reported inside Intel's `igd12um64xe2.dll` as Intel D3D12 driver access violations and include the faulting module offset. The launcher no longer recommends NVIDIA MFG-Unlocker or pagefile changes for this Intel-driver signature; it states that the triggering command/resource is still unknown.

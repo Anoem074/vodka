@@ -311,9 +311,14 @@ pub(crate) fn prepare(
         return None;
     }
     let host = crate::host::host()?;
-    if intel_cpu_fallback(layout, crate::host::host_vendor_id()) {
+    let vendor = crate::host::host_vendor_id();
+    let device = crate::host::host_device_id();
+    if intel_cpu_fallback(layout, vendor, device) {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("GPU mip detile: using the CPU fallback for Intel 64-KiB D swizzles after B580 GPU readback mismatch"));
+        ONCE.call_once(|| tracing::warn!(
+            vendor, device,
+            "GPU mip detile: using the CPU detile and upload path for an affected Intel adapter or swizzle"
+        ));
         return None;
     }
     if pass().is_none() {
@@ -551,8 +556,10 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
         && u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) >= 64 * 1024
 }
 
-fn intel_cpu_fallback(layout: &Layout, vendor_id: u32) -> bool {
-    vendor_id == 0x8086 && layout.desc.swizzle == Swizzle::SW_64KB_D
+fn intel_cpu_fallback(layout: &Layout, vendor_id: u32, device_id: u32) -> bool {
+    // Two detiles on one list reproduced DEVICE_HUNG on B580 driver
+    // 32.0.101.9261, even with independent scratch and texture resources.
+    vendor_id == 0x8086 && (device_id == 0xe20b || layout.desc.swizzle == Swizzle::SW_64KB_D)
 }
 
 #[cfg(test)]
@@ -807,10 +814,19 @@ mod tests {
     fn intel_64k_d_swizzle_uses_the_existing_cpu_detile_fallback() {
         let layout = layout(Swizzle::SW_64KB_D, Dimension::Tex2d, 1024, 1024, 1);
         assert!(supports(&layout, 0), "format addressing is available for CPU detile");
-        assert!(intel_cpu_fallback(&layout, 0x8086));
-        assert!(!intel_cpu_fallback(&layout, 0x1002));
-        assert!(!intel_cpu_fallback(&layout, 0x10de));
-        assert!(!intel_cpu_fallback(&layout, 0));
+        assert!(intel_cpu_fallback(&layout, 0x8086, 0));
+        assert!(!intel_cpu_fallback(&layout, 0x1002, 0));
+        assert!(!intel_cpu_fallback(&layout, 0x10de, 0));
+        assert!(!intel_cpu_fallback(&layout, 0, 0));
+    }
+
+    #[test]
+    fn b580_uses_cpu_detile_for_multiple_uploads() {
+        let layout = layout(Swizzle::SW_256B_S, Dimension::Tex2d, 512, 512, 1);
+        assert!(supports(&layout, 0));
+        assert!(intel_cpu_fallback(&layout, 0x8086, 0xe20b));
+        assert!(!intel_cpu_fallback(&layout, 0x8086, 0));
+        assert!(!intel_cpu_fallback(&layout, 0x1002, 0xe20b));
     }
 
     #[test]
@@ -882,7 +898,7 @@ mod tests {
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
         };
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
@@ -1007,7 +1023,7 @@ mod tests {
                     seed ^= seed << 5;
                     *byte = seed as u8;
                 }
-                if intel_cpu_fallback(&layout, 0x8086) {
+                if intel_cpu_fallback(&layout, 0x8086, 0) {
                     let mut expected = vec![0u8; row_bytes * m.height as usize];
                     layout.detile(&tiled, 0, 0, &mut expected, row_bytes, 0).expect("CPU detile fallback");
                     assert!(expected.iter().any(|&byte| byte != 0), "synthetic CPU fallback must preserve source bytes");
@@ -1062,7 +1078,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_COMMON,
                     ))
                 };
-                let (first, first_at, first_scratch) =
+                let (_first, first_at, first_scratch) =
                     output_buffer(output_bytes as u64, make_output).expect("first scratch output");
                 let (output, output_at, scratch) =
                     output_buffer(output_bytes as u64, make_output).expect("scratch output");
@@ -1099,8 +1115,12 @@ mod tests {
                     .expect("list");
                 let texture_location = copy_location(&texture, None);
                 let readback_location = copy_location(&readback, Some(footprint));
-                // Two independent detiles overwrite the same subresource.
-                // A reversed copy order would leave zeros in the readback.
+                // A production copy wave contains distinct destinations.
+                let zero_texture = resource(
+                    &device, D3D12_HEAP_TYPE_DEFAULT, &texture_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let zero_location = copy_location(&zero_texture, None);
                 let zeros = buffer(
                     &device,
                     D3D12_HEAP_TYPE_UPLOAD,
@@ -1111,6 +1131,7 @@ mod tests {
                 zeros.Map(0, None, Some(&mut ptr)).expect("map zeros");
                 std::ptr::write_bytes(ptr.cast::<u8>(), 0, tiled.len());
                 zeros.Unmap(0, None);
+                let first = make_output(SCRATCH_BYTES).expect("separate output buffer");
                 let previous = Prepared {
                     raw: zeros,
                     output: first,
@@ -1124,9 +1145,14 @@ mod tests {
                     params: prepared.params,
                 };
                 let wave = [previous, prepared];
-                record_wave_with(Some(&pass), &list, &wave, true, Some, |d| {
+                // Production avoids the GPU route on this adapter. Exercise
+                // the single-dispatch control by default, with the original
+                // device-hang comparison explicitly selectable for diagnosis.
+                let ops = if std::env::var_os("VODKA_TEST_DETILE_PAIR").is_some() { &wave[..] } else { &wave[1..] };
+                record_wave_with(Some(&pass), &list, ops, batch_enabled(), Some, |d| {
                     let from = copy_location(&d.output, Some(d.footprint));
-                    list.CopyTextureRegion(&texture_location, 0, 0, 0, &from, None);
+                    let destination = if std::ptr::eq(d, &wave[0]) { &zero_location } else { &texture_location };
+                    list.CopyTextureRegion(destination, 0, 0, 0, &from, None);
                 });
                 list.ResourceBarrier(&[crate::host::transition(
                     &texture,
@@ -1141,8 +1167,11 @@ mod tests {
                 let event = CreateEventW(None, false, false, None).expect("event");
                 queue.Signal(&fence, 1).expect("signal");
                 fence.SetEventOnCompletion(1, event).expect("fence event");
-                WaitForSingleObject(event, INFINITE);
+                let wait = WaitForSingleObject(event, 10_000);
                 let _ = CloseHandle(event);
+                device.GetDeviceRemovedReason().expect("detile device remained live");
+                assert_eq!(wait.0, 0, "wait for detile fence");
+                assert_eq!(fence.GetCompletedValue(), 1);
 
                 let mut expected = vec![0u8; row_bytes * m.height as usize];
                 layout
@@ -1152,9 +1181,9 @@ mod tests {
                 readback.Map(0, None, Some(&mut ptr)).expect("map readback");
                 let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), output_bytes);
                 for y in 0..m.height as usize {
-                    assert_eq!(
-                        &bytes[y * row_pitch..y * row_pitch + row_bytes],
-                        &expected[y * row_bytes..(y + 1) * row_bytes],
+                    assert!(
+                        bytes[y * row_pitch..y * row_pitch + row_bytes]
+                            == expected[y * row_bytes..(y + 1) * row_bytes],
                         "{width}x{height} {bpe}B swizzle {:?}, row {y}",
                         swizzle
                     );

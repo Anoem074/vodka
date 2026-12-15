@@ -1877,10 +1877,15 @@ pub(crate) fn hardware_host_attempted() -> bool {
 }
 
 static HOST_VENDOR_ID: AtomicU32 = AtomicU32::new(0);
+static HOST_DEVICE_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Selected adapter vendor, or zero before a D3D12 host is created.
 pub(crate) fn host_vendor_id() -> u32 {
     HOST_VENDOR_ID.load(Ordering::Acquire)
+}
+
+pub(crate) fn host_device_id() -> u32 {
+    HOST_DEVICE_ID.load(Ordering::Acquire)
 }
 
 /// Offline translation may apply replacements without ever creating a GPU.
@@ -2394,6 +2399,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             }
         }
         let (device, selected, desc) = select_device(usage)?;
+        HOST_DEVICE_ID.store(desc.DeviceId, Ordering::Release);
         HOST_VENDOR_ID.store(desc.VendorId, Ordering::Release);
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
