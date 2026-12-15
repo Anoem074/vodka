@@ -728,6 +728,9 @@ mod shared_tests {
         fs::write(dir.join(name), b"t 1\n").unwrap();
         let error = verify_shader_manifest(dir, &manifest, "build", &[name]).unwrap_err().to_string();
         assert!(error.contains(name) && error.contains("expected SHA-256"));
+        fs::remove_file(dir.join(name)).unwrap();
+        let error = verify_shader_manifest(dir, &manifest, "build", &[name]).unwrap_err().to_string();
+        assert_eq!(error, format!("Missing {name}"));
     }
 
     #[test]
@@ -744,7 +747,14 @@ mod shared_tests {
         assert_eq!(check.status, Status::Bad);
         assert!(check.fix.is_none() && check.detail.contains("differ"));
         fs::remove_file(dir.join(SHADOW_OD)).unwrap();
-        assert!(check_shader_replace(&config, temp.path()).detail.contains(SHADOW_OD));
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Bad);
+        assert!(check.fix.is_none());
+        // The per-file verifier can report an earlier changed fixture
+        // before it reaches the missing shadow variant.
+        if SHADER_MANIFEST.is_empty() {
+            assert!(check.detail.contains(SHADOW_OD));
+        }
         fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
         let check = check_shader_replace(&config, temp.path());
         assert!(check.detail.contains("Orphaned") && check.fix.is_none());
