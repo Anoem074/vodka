@@ -178,6 +178,7 @@ void rt_count(uint i, bool lanes)
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_flags(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // A table's constant view (README "Descriptors"): with the top bit of its dword set, its constants lie in the
 // heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap slot
@@ -9850,7 +9851,7 @@ void comp_main()
                     bool _33109;
                     uint tl_171_384 = _50.Load<uint>(((_171 + 384u) >> 5u) << 2u);
                     uint s_171_384 = min(tl_171_384, 999999u);
-                    RWBuffer<float4> h_rwbuf_171_384 = heap_rwbuf(s_171_384);
+                    RWBuffer<uint> h_rwbuf_171_384 = heap_flags(s_171_384);
                     uint tl_171_672 = _50.Load<uint>(((_171 + 672u) >> 5u) << 2u);
                     bool cbp_171_672 = (tl_171_672 >> 31u) != 0u;
                     uint cbo_171_672 = cbp_171_672 ? (tl_171_672 << 4u) : 0u;
@@ -10210,7 +10211,7 @@ void comp_main()
                                 if (4294967295u != _24716)
                                 {
                                     uint _24917 = ((_24712 + (((_24673 * uint(float(_24610))) * _24673) * _24680)) + (_24680 * _24714)) + ((_24680 * _24716) * _24673);
-                                    h_rwbuf_171_384[min(_24917, 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                    h_rwbuf_171_384[min(_24917, 134217727u)] = 0x40u;
                                     _31494 = _24917;
                                 }
                                 else
@@ -11141,7 +11142,7 @@ void comp_main()
                                         uint _31461;
                                         if (4294967295u != _26011)
                                         {
-                                            h_rwbuf_171_384[min((((_26007 + (((_25970 * uint(float(_25909))) * _25970) * _25976)) + (_25976 * _26009)) + ((_25976 * _26011) * _25970)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                            h_rwbuf_171_384[min((((_26007 + (((_25970 * uint(float(_25909))) * _25970) * _25976)) + (_25976 * _26009)) + ((_25976 * _26011) * _25970)), 134217727u)] = 0x40u;
                                             _31457 = 64u;
                                             _31458 = _26088;
                                             _31459 = _26155;

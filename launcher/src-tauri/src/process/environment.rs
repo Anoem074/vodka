@@ -309,9 +309,12 @@ pub(super) fn build(
     } else {
         Values::new()
     };
-    let frame_generation_override = ctx
-        .inherited("LARP_FRAME_GENERATION")
-        .and_then(|s| s.to_str());
+    #[cfg(windows)]
+    let frame_generation_override = std::env::var("LARP_FRAME_GENERATION").ok();
+    #[cfg(windows)]
+    let frame_generation_override = frame_generation_override.as_deref();
+    #[cfg(not(windows))]
+    let frame_generation_override = ctx.inherited("LARP_FRAME_GENERATION").and_then(|s| s.to_str());
     let frame_generation = frame_generation_override
         .or_else(|| saved_settings.get("frame_generation").map(String::as_str));
     let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess") {

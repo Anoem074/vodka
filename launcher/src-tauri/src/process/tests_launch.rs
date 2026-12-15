@@ -296,6 +296,30 @@ fn play_explicit_frame_generation_off_reaches_the_xess_runtime() {
 }
 
 #[test]
+fn windows_diagnostic_off_overrides_saved_xess_on() {
+    const CHILD: &str = "VODKA_TEST_XESS_OVERRIDE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["windows_diagnostic_off_overrides_saved_xess_on", "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_FRAME_GENERATION", "off")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg = shader_config(root);
+    let ini = settings::path(&cfg.paths.data_dir);
+    fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    fs::write(ini, b"frame_generator=xess\nframe_generation=2x\n").unwrap();
+    let play = prepare_command_for_adapter(&cfg, root, Kind::Play, None).unwrap();
+    assert_eq!(child_env(&play, "LARP_FRAME_GENERATION"), Some(std::ffi::OsStr::new("off")));
+    assert_eq!(child_env(&play, "LARP_XESS_FG"), Some(std::ffi::OsStr::new("0")));
+}
+
+#[test]
 fn play_falls_back_only_for_missing_saved_bindings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

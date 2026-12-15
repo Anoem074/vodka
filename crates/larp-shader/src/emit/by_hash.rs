@@ -690,7 +690,16 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        uint_buffer: classifier_flags(h, classifier_uint()),
+        uint_buffer: match h {
+            // These passes share an R8_UINT ray-binning flag buffer at
+            // different offsets of table 1. Its scalar values are integers
+            // in the console registers, including the 0x40 flag.
+            0x6d7fe7745ab9c6d8 => Some((5, 96)),
+            0x3592426e3e9142d8 => Some((5, 64)),
+            0x741447eb077ae6d3 => Some((5, 0)),
+            0xf22a76fcb967ee59 => Some((5, 72)),
+            _ => classifier_flags(h, classifier_uint()),
+        },
     }
 }
 

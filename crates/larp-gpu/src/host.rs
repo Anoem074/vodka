@@ -8846,13 +8846,18 @@ impl Host {
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+        use crate::submitzones::{texture, Texture};
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, coalesce.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained, coalesce);
+        texture(Texture::Mips, || self.mips_send(number, coalesce.as_deref_mut()));
+        if let Some(drained) = texture(Texture::EventsTake, crate::texevents::take) {
+            texture(Texture::EventsUpload, || self.texture_drain(number, drained, coalesce));
         }
+        texture(Texture::FlipAndRetire, || self.texture_finish());
+    }
+
+    fn texture_finish(&self) {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();

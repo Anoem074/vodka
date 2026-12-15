@@ -196,6 +196,7 @@ uniform RaytracingAccelerationStructure _38 : register(t250, space1);
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_flags(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
@@ -3280,7 +3281,7 @@ void comp_main()
                                             {
                                                 uint slot_T5_120 = table_lists.Load<uint>(((_79 + 288u) >> 5u) << 2u);
                                                 uint view_T5_120 = min(slot_T5_120, 999999u);
-                                                heap_RWBuffer_float4(view_T5_120)[min((((_2506 + (((_2464 * uint(float(_2379))) * _2464) * _2474)) + (_2474 * _2508)) + ((_2474 * _2510) * _2464)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                                heap_flags(view_T5_120)[min((((_2506 + (((_2464 * uint(float(_2379))) * _2464) * _2474)) + (_2474 * _2508)) + ((_2474 * _2510) * _2464)), 134217727u)] = 0x40u;
                                             }
                                         }
                                         float _2815 = _2363 + _562;

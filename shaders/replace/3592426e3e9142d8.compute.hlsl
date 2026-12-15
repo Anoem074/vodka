@@ -218,6 +218,7 @@ SamplerState _63 : register(s0, space0);
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_flags(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_RWTexture2D_float4(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture1D<float4> heap_Texture1D_float4(uint i) { Texture1D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -6878,7 +6879,7 @@ void comp_main()
             bool _8817;
             uint slot_5_256 = asuint(asfloat(table_lists.Load<uint>(((_100 + 256u) >> 5u) << 2u)));
             uint hslot_5_256 = min(slot_5_256, 999999u);
-            RWBuffer<float4> rwbuf_5_256 = heap_RWBuffer_float4(hslot_5_256);
+            RWBuffer<uint> rwbuf_5_256 = heap_flags(hslot_5_256);
             if (31u != _4172)
             {
                 bool _4229 = (slot_5_512 >> 31u) != 0u;
@@ -7315,7 +7316,7 @@ void comp_main()
                         uint _8921;
                         if (4294967295u != _4484)
                         {
-                            rwbuf_5_256[min((((_4480 + (((_4439 * uint(float(_4354))) * _4439) * _4449)) + (_4449 * _4482)) + ((_4449 * _4484) * _4439)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                            rwbuf_5_256[min((((_4480 + (((_4439 * uint(float(_4354))) * _4439) * _4449)) + (_4449 * _4482)) + ((_4449 * _4484) * _4439)), 134217727u)] = 0x40u;
                             _8920 = _4486;
                             _8921 = _4488;
                         }
@@ -8993,7 +8994,7 @@ void comp_main()
                                 if (4294967295u != _7547)
                                 {
                                     uint _7810 = (_7512 * _7547) * _7503;
-                                    rwbuf_5_256[min((((_7543 + (((_7503 * uint(float(_7420))) * _7503) * _7512)) + (_7512 * _7545)) + _7810), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                    rwbuf_5_256[min((((_7543 + (((_7503 * uint(float(_7420))) * _7503) * _7512)) + (_7512 * _7545)) + _7810), 134217727u)] = 0x40u;
                                     _8834 = _7810;
                                 }
                                 else

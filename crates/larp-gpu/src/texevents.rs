@@ -1148,7 +1148,7 @@ impl Late {
     // owned by the other. Wait with only the event mutex, never the shard,
     // registry or upload queue: the owner needs those to publish metadata.
     fn read_with(&self, by_drain: bool, read: impl FnOnce() -> Bytes) {
-        {
+        let acquired = crate::submitzones::texture(crate::submitzones::Texture::ReaderWait, || {
             let mut state = self.state();
             // A drain-only event holds the worker's place even before its
             // read starts. The drain always reaches it before later uploads.
@@ -1159,9 +1159,13 @@ impl Late {
                 state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             if !matches!(*state, Bytes::Waiting) {
-                return;
+                return false;
             }
             *state = Bytes::Reading;
+            true
+        });
+        if !acquired {
+            return;
         }
 
         // Keep Reading visible through all metadata updates. A panic on
@@ -1197,13 +1201,15 @@ fn read_late(late: &Late, by_drain: bool) {
 }
 
 fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
+    use crate::submitzones::{Texture, texture};
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
-    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+    let created = texture(Texture::Create, || late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }));
+    if created.is_none() {
         if matches!(*late.state(), Bytes::Reading) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
@@ -1219,18 +1225,21 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         }
         return Bytes::Read(None, 0);
     }
-    let footprints = late.shape.footprints(&late.hosted.desc);
-    let memory = footprints.and_then(|f| {
-        upload_then(
-            f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
-            |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
-                cut
-            },
-        )
+    let (footprints, memory) = texture(Texture::UploadAlloc, || {
+        let footprints = late.shape.footprints(&late.hosted.desc);
+        let memory = footprints.and_then(|f| {
+            upload_then(
+                f.total,
+                |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+                |q, cut| {
+                    if !by_drain {
+                        q.bytes += f.total;
+                    }
+                    cut
+                },
+            )
+        });
+        (footprints, memory)
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
@@ -1238,11 +1247,13 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+    let (detiled, _missing) = texture(Texture::TitleRead, || {
+        with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &late.shape.runs));
+            }
+            texture(Texture::Detile, || crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts))
+        })
     });
     let counted = if by_drain { 0 } else { f.total };
     if !matches!(*late.state(), Bytes::Reading) {

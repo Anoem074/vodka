@@ -98,6 +98,38 @@ struct Timings {
     place: Place,
     since: Instant,
     buckets: [Duration; STAGES],
+    textures: [Duration; Texture::Count as usize],
+}
+
+/// Subphases of the texture preparation stage. The drain's read and detile
+/// times are nested in EventsTake. Detile is nested in TitleRead.
+#[derive(Clone, Copy)]
+pub(crate) enum Texture {
+    Mips,
+    EventsTake,
+    EventsUpload,
+    FlipAndRetire,
+    ReaderWait,
+    Create,
+    UploadAlloc,
+    TitleRead,
+    Detile,
+    Count,
+}
+
+pub(crate) fn texture<R>(phase: Texture, f: impl FnOnce() -> R) -> R {
+    let active = threshold().is_some() && TIMINGS.with_borrow(Option::is_some);
+    if !active {
+        return f();
+    }
+    let since = Instant::now();
+    let result = f();
+    TIMINGS.with_borrow_mut(|current| {
+        if let Some(current) = current {
+            current.textures[phase as usize] += since.elapsed();
+        }
+    });
+    result
 }
 
 fn threshold() -> Option<Duration> {
@@ -120,6 +152,7 @@ impl Timings {
         let total: Duration = self.buckets[..Place::Execute as usize].iter().sum();
         if threshold().is_some_and(|minimum| total >= minimum) {
             let ms = |place: Place| self.buckets[place as usize].as_secs_f64() * 1e3;
+            let tex = |phase: Texture| self.textures[phase as usize].as_secs_f64() * 1e3;
             tracing::warn!(
                 total_ms = total.as_secs_f64() * 1e3,
                 lock_ms = ms(Place::Lock), plan_ms = ms(Place::Plan),
@@ -129,6 +162,11 @@ impl Timings {
                 flush_ms = ms(Place::Flush), snapshots_ms = ms(Place::Snapshots),
                 pieces_ms = ms(Place::PiecesSend), texture_ms = ms(Place::TextureSend),
                 small_uploads_ms = ms(Place::SmallSend), card_before_ms = ms(Place::CardBefore),
+                mip_drain_ms = tex(Texture::Mips), event_take_ms = tex(Texture::EventsTake),
+                event_upload_ms = tex(Texture::EventsUpload), flip_retire_ms = tex(Texture::FlipAndRetire),
+                reader_wait_ms = tex(Texture::ReaderWait), texture_create_ms = tex(Texture::Create),
+                texture_upload_alloc_ms = tex(Texture::UploadAlloc),
+                title_read_and_detile_ms = tex(Texture::TitleRead), detile_ms = tex(Texture::Detile),
                 "Arc diagnostic: slow CPU submission stages"
             );
         }
@@ -195,6 +233,7 @@ pub(crate) fn submission() -> Opened {
             place: Place::Lock,
             since: Instant::now(),
             buckets: [Duration::ZERO; STAGES],
+            textures: [Duration::ZERO; Texture::Count as usize],
         })))
     });
     if !larp_tracy::ON {
@@ -268,7 +307,10 @@ mod tests {
     #[test]
     fn repeated_stage_charges_only_its_elapsed_intervals() {
         let start = Instant::now();
-        let mut timings = Timings { place: Place::Steps, since: start, buckets: [Duration::ZERO; STAGES] };
+        let mut timings = Timings {
+            place: Place::Steps, since: start, buckets: [Duration::ZERO; STAGES],
+            textures: [Duration::ZERO; Texture::Count as usize],
+        };
         timings.charge(start + Duration::from_millis(100));
         timings.place = Place::Snapshots;
         timings.charge(start + Duration::from_millis(350));
