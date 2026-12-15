@@ -47,6 +47,20 @@ fn emit_shipped_shaders() {
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
 }
 
+fn stage_shader_manifest() {
+    println!("cargo:rerun-if-env-changed=VODKA_SHADER_MANIFEST");
+    let bytes = env::var_os("VODKA_SHADER_MANIFEST").map_or_else(Vec::new, |path| {
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        fs::read(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
+    });
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("shader-pack.txt"),
+        bytes,
+    )
+    .unwrap();
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=icons/icon.png");
@@ -58,5 +72,6 @@ fn main() {
     let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
     emit_shipped_shaders();
+    stage_shader_manifest();
     tauri_build::build();
 }

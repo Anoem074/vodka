@@ -28,29 +28,62 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The published v0.7.2 pack is unchanged in v0.7.3. Pin one digest over
-// the sorted release manifest (name, NUL, binary SHA-256), including the
-// guarded variant. Regenerate with bundled_shader_fingerprint when shipping
-// changed replacements. Launcher-only builds never read Cargo's DXC outputs.
+// Retain the published pack check for standalone launcher builds that do
+// not receive a manifest from the release packager.
 const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+const SHADER_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/shader-pack.txt"));
+
+fn shader_digest(dir: &Path, name: &str) -> Result<sha2::digest::Output<sha2::Sha256>> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut file = fs::File::open(dir.join(name)).with_context(|| format!("Missing {name}"))?;
+    let len = file.metadata()?.len();
+    anyhow::ensure!((1..=16 * 1024 * 1024).contains(&len), "Invalid size for {name}");
+    let mut digest = sha2::Sha256::new();
+    let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
+    anyhow::ensure!(read == len, "Incomplete read of {name}");
+    Ok(digest.finalize())
+}
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-
     let mut pack = Sha256::new();
     for &name in names {
-        let mut file = fs::File::open(dir.join(name)).with_context(|| format!("Missing {name}"))?;
-        let len = file.metadata()?.len();
-        anyhow::ensure!((1..=16 * 1024 * 1024).contains(&len), "Invalid size for {name}");
-        let mut digest = Sha256::new();
-        let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
-        anyhow::ensure!(read == len, "Incomplete read of {name}");
         pack.update(name.as_bytes());
         pack.update([0]);
-        pack.update(digest.finalize());
+        pack.update(shader_digest(dir, name)?);
     }
     Ok(format!("{:x}", pack.finalize()))
+}
+
+fn verify_shader_manifest(dir: &Path, manifest: &str, build_id: &str, names: &[&str]) -> Result<()> {
+    let mut lines = manifest.lines();
+    let header = format!("VODKA-SHADER-PACK:{build_id};");
+    anyhow::ensure!(lines.next() == Some(header.as_str()), "Shader manifest build ID mismatch");
+    for &name in names {
+        let Some((expected, entry)) = lines.next().and_then(|line| line.split_once("  ")) else {
+            anyhow::bail!("Shader manifest is missing {name}");
+        };
+        anyhow::ensure!(entry == name && expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid shader manifest entry for {name}");
+        let actual = format!("{:x}", shader_digest(dir, name)?);
+        anyhow::ensure!(actual == expected, "{name} differs (expected SHA-256 {expected}, found {actual})");
+    }
+    anyhow::ensure!(lines.next().is_none(), "Unexpected shader manifest entry");
+    Ok(())
+}
+
+fn verify_bundled_shaders(dir: &Path) -> Result<()> {
+    if SHADER_MANIFEST.is_empty() {
+        anyhow::ensure!(bundled_fingerprint(dir)? == SHADER_PACK_SHA256,
+            "One or more files differ from the bundled shader pack.");
+        return Ok(());
+    }
+    let mut names = RELEASE_SHADERS.to_vec();
+    names.push(SHADOW_OD);
+    names.sort_unstable();
+    verify_shader_manifest(dir, SHADER_MANIFEST, env!("VODKA_BUILD_ID"), &names)
 }
 
 fn bundled_fingerprint(dir: &Path) -> Result<String> {
@@ -135,7 +168,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     restore_promoted_sidecars(&dir);
     let mut check = shaders::check_shader_replace(config, root);
-    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
+    if !dir.is_dir() || check.fix.is_some()
+        || (SHADER_MANIFEST.is_empty() && dir.join(".vodka-build").is_dir())
+    {
         return check;
     }
     if check.status != Status::Ok {
@@ -147,8 +182,8 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         }
         return check;
     }
-    let issue = match bundled_fingerprint(&dir) {
-        Ok(hash) if hash == SHADER_PACK_SHA256 => {
+    let issue = match verify_bundled_shaders(&dir) {
+        Ok(()) => {
             if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
                 RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
             }) {
@@ -157,7 +192,6 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             }
             return check;
         }
-        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
         Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
     };
     check.status = Status::Bad;
@@ -589,7 +623,7 @@ mod shared_tests {
         assert_eq!(shaders::check_shader_replace(&config, temp.path()).status, Status::Warn);
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Ok, "{}", check.detail);
-        assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+        verify_bundled_shaders(&dir).unwrap();
 
         for name in &skipped {
             fs::remove_file(dir.join(name)).unwrap();
@@ -681,6 +715,22 @@ mod shared_tests {
     }
 
     #[test]
+    fn shipped_manifest_binds_exact_bytes_and_build_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let name = "0123456789abcdef.compute.views";
+        fs::write(dir.join(name), b"t 1\r\n").unwrap();
+        let hash = shader_digest(dir, name).unwrap();
+        let manifest = format!("VODKA-SHADER-PACK:build;\n{hash:x}  {name}\n");
+        verify_shader_manifest(dir, &manifest, "build", &[name]).unwrap();
+        assert!(verify_shader_manifest(dir, &manifest, "other", &[name]).is_err());
+        assert!(verify_shader_manifest(dir, &manifest, "build", &[]).is_err());
+        fs::write(dir.join(name), b"t 1\n").unwrap();
+        let error = verify_shader_manifest(dir, &manifest, "build", &[name]).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("expected SHA-256"));
+    }
+
+    #[test]
     fn bundled_integrity_errors_never_offer_cleanup_or_restrict_custom_packs() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
@@ -705,8 +755,11 @@ mod shared_tests {
     #[test]
     #[ignore = "requires the compiled shader pack built with the release DXC"]
     fn bundled_shader_fingerprint() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
-        assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+        let dir = std::env::var_os("VODKA_SHADER_REPLACE_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"),
+            PathBuf::from,
+        );
+        verify_bundled_shaders(&dir).unwrap();
     }
 
     #[test]

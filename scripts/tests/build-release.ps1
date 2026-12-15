@@ -29,9 +29,9 @@ function Assert-MirrorFailure([string]$Pattern) {
     throw "Expected mirror asset validation to fail with '$Pattern'."
 }
 
-function Assert-PackageFailure([string]$Pattern) {
+function Assert-PackageFailure([string]$Pattern, [switch]$AllowDirty) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty:$AllowDirty
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -76,7 +76,18 @@ try {
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
-    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $launcher = 'target/launcher/release/larp-launcher.exe'
+    $fixtureShaders = [string[]](@(
+        'bbbbbbbbbbbbbbbb.compute.dxil', "$shadow.dxil",
+        ($odName -replace '^shader-replace/', '')
+    ) + @($sidecars -replace '^shader-replace/', ''))
+    [Array]::Sort($fixtureShaders, [StringComparer]::Ordinal)
+    $manifestLines = foreach ($name in $fixtureShaders) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $target "shader-replace/$name")).Hash.ToLowerInvariant()
+        "$hash  $name"
+    }
+    $manifest = "VODKA-SHADER-PACK:aaaaaaaaaaaa-20260101000000;`n" + ($manifestLines -join "`n") + "`n"
+    Set-FixtureFile $launcher $id
     $native = Join-Path $target 'linux launcher'
     $header = [byte[]]::new(64)
     $header[0] = 127
@@ -102,6 +113,8 @@ try {
     Set-FixtureFile 'dist/vodka-win64/README.md' 'old folder'
     $setup = Join-Path $fixture 'dist\VODKA-Setup.exe'
     $zip = Join-Path $fixture 'dist\vodka-win64.zip'
+    Assert-PackageFailure 'Launcher shader manifest differs'
+    Set-FixtureFile $launcher ($id + $manifest)
     # A missing installer tool must be diagnosed before checking an absent
     # binary, even in a checkout whose name contains wildcard characters.
     $oldNsis = $env:MAKENSIS
@@ -247,6 +260,10 @@ try {
     Set-FixtureFile 'shaders/replace/local.hlsli' 'untracked'
     Assert-PackageFailure '\?\? shaders/replace/local\.hlsli'
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
+    Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
+    Set-FixtureFile "target/$odName" ('2' * 32)
+    Assert-PackageFailure 'Launcher shader manifest differs' -AllowDirty
+    Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('0' * 32)
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Embed a build-specific SHA-256 manifest for the Windows replacement shader pack and check the launcher, renderer and packaged shader bytes before publishing. The v0.7.5 warning came from an older fixed digest and 86 text sidecars with different line endings. The shader code and cache identities are unchanged.
+- Report the installed Intel display driver version for the selected PCI adapter when DXGI does not supply a version.
+
 - Consolidate both Intel Arc branches on upstream v0.7.5. Retain the Intel mesh root transition, allocator leases and ordered list cuts in the new recording model, alongside the XeSS bounds and result checks, cache identity changes and measured shader lowering improvements.
 - Flush coalesced enhanced barriers before the final mesh PSO bind. Update the physical translated-shader fixture to use the descriptor table introduced upstream, with aligned raw UAV views.
 - Use the existing CPU detile and upload route on Arc B580. A two-dispatch GPU detile wave reproduced `DEVICE_HUNG` on driver 32.0.101.9261 even with independent scratch and texture resources and batching disabled. Single-dispatch controls still pass.

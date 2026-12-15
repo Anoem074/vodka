@@ -278,18 +278,7 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
-
-    # Embed the web UI built above.
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
-        RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $null
-        CARGO_TARGET_DIR = $launcherTargetDir
-        VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
 }
-
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -355,6 +344,37 @@ foreach ($source in $sources) {
         $shaderFiles[$odName] = $od
     }
 }
+
+# Bind the Windows launcher to the exact shader bytes selected by this build.
+$shaderNames = [string[]]@($shaderFiles.Keys)
+[Array]::Sort($shaderNames, [StringComparer]::Ordinal)
+$shaderHashes = @{}
+$shaderLines = foreach ($name in $shaderNames) {
+    $shaderHashes[$name] = (Get-FileHash -LiteralPath $shaderFiles[$name].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$($shaderHashes[$name])  $name"
+}
+$shaderManifest = "VODKA-SHADER-PACK:$buildId;" + "`n" + ($shaderLines -join "`n") + "`n"
+function Assert-ShaderManifest([byte[]]$Bytes) {
+    if (-not [Text.Encoding]::GetEncoding(28591).GetString($Bytes).Contains($shaderManifest)) {
+        throw 'Launcher shader manifest differs from the current shader outputs. Rebuild before packaging.'
+    }
+}
+if (-not $SkipBuild) {
+    $shaderManifestPath = Join-Path $launcherTargetDir "shader-pack-$buildId.txt"
+    [void][IO.Directory]::CreateDirectory($launcherTargetDir)
+    [IO.File]::WriteAllText($shaderManifestPath, $shaderManifest, [Text.Encoding]::ASCII)
+    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = $null
+        CARGO_TARGET_DIR = $launcherTargetDir
+        VODKA_BUILD_ID = $buildId
+        VODKA_SHADER_MANIFEST = $shaderManifestPath
+    } { cargo build --release --locked }
+}
+Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+$launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
+Assert-BuildId 'vodka-launcher.exe' $launcherBytes $buildId
+Assert-ShaderManifest $launcherBytes
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
@@ -465,6 +485,12 @@ try {
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
             Assert-BuildId "zipped $name" $memory.ToArray() $buildId
+            if ($name -eq 'vodka-launcher.exe') { Assert-ShaderManifest $memory.ToArray() }
+        }
+        foreach ($name in $shaderNames) {
+            $stream = $entries["shader-replace/$name"].Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+            if ($actual -ne $shaderHashes[$name]) { throw "Zipped shader differs from the launcher manifest: $name" }
         }
     } finally {
         $archive.Dispose()
