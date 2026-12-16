@@ -540,7 +540,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     t, esc, backendText, tx: (...args) => esc(t(...args)), icons: {}, notice: undefined,
     setupChecks: [{ fix: true }], isBulkSetupFix: () => true,
     config: { paths: { gameDir: 'F:/old', larpExe: 'F:/vodka.exe' }, launch: { console: 'series-x' } },
-    settingValue: () => 'default',
+    defaultUpscalerMode, settingValue: () => 'default',
     pathFields: [{ key: 'gameDir', label: 'Game Folder' }], updateInstalling: false, updateRevision: 0,
     tab: 'Play', capturingBind: {}, runtimeBusy: false, runtimeRequest: 0, renderPane() {},
     el(id) {

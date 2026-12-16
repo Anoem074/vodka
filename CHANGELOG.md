@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Merge upstream v0.7.6 and retain Intel command allocator, CPU detile, copyback, translator and diagnostic policies. Combine upstream sidecar migration with the Windows build-specific shader manifest. Confirm that the recurring Arc world-load hang also occurs with Frame Generation off.
 - Match the ray-binning flag buffer's R8_UINT descriptor in the four compute programs observed using it. Preserve the integer flag value in both bundled replacements and the fallback translator. Honor the explicit Frame Generation Off diagnostic override on Windows and break the texture submission stage down into drain, reader wait, creation, allocation, detiling, upload and descriptor work.
 - Add opt-in Arc world-load tracing around the recurring compute sequence, bounded UAV refusal records, a standalone device-removal reason and a CPU submission stage breakdown. Add independent ordering, barrier and queue-depth isolation controls. Explicitly propagate Frame Generation Off into the renderer and verify XeSS FG leaves the standard swap chain active.
 - Keep the source texture of each recorded copyback alive until the GPU submission completes. Remove pending first copybacks before their source enters retirement. Adapted from LarpCity #6889 for VODKA's submission-tail model.
