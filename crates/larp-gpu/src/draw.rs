@@ -10914,12 +10914,21 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        let trace_rejection = |what: &str| {
+            if kind == MESH && stride == 12 && max == 1 && records.counter.is_none()
+                && crate::arc_trace::indirect_readback()
+            {
+                crate::arc_trace::rejected_mesh(list, records.address, what);
+            }
+        };
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
+            trace_rejection(what);
         };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            trace_rejection("no host pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
@@ -11131,6 +11140,7 @@ impl State {
             if exec_kind == DISPATCH {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Bind);
             }
+            trace_rejection("graphics preparation or binding rejected");
             why("prepare failed");
             return false;
         }
@@ -11157,6 +11167,14 @@ impl State {
                 record_values=unknown",
                 args.id(), args.span(), clamped.is_some(), parts.is_some())
         });
+        if let Some(trace) = traced
+            && exec_kind == DISPATCH && sig_stride == 12 && max == 1 && counter.is_none() && parts.is_none()
+            && let Some(stage) = p.stages.first()
+        {
+            crate::arc_trace::snapshot_indirect(
+                list, trace, &stage.shader.hash, bounded, at, clamped.is_none().then_some(arguments),
+            );
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}{}", trace_label(traced)), kind == DISPATCH)

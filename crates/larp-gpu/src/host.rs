@@ -5017,6 +5017,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    arc_indirect: Vec<crate::arc_trace::IndirectSnapshot>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5137,6 +5138,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            arc_indirect,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -5165,6 +5167,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        arc_indirect.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -7952,6 +7955,11 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
+    if crate::arc_trace::indirect_readback() {
+        for snapshot in std::mem::take(&mut list.deferred().arc_indirect) {
+            snapshot.land();
+        }
+    }
     let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
@@ -9165,15 +9173,16 @@ impl Host {
     /// list that can read it).
     fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         use crate::mips::Op;
+        use crate::submitzones::{Texture, texture, texture_scope};
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
-        let ops = crate::mips::take();
+        texture(Texture::MipMaintenance, crate::mips::submission);
+        let ops = texture(Texture::MipTake, crate::mips::take);
         if ops.is_empty() {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        crate::mips::prepare_burst(&ops);
+        texture(Texture::MipBurst, || crate::mips::prepare_burst(&ops));
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -9191,7 +9200,7 @@ impl Host {
                 std::sync::Arc::as_ptr(hosted) as usize,
                 |s| std::sync::Arc::as_ptr(&s.hosted) as usize,
                 || {
-                    let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                    let texture = hosted.texture_for_mip_drain()?.clone();
                     let state = if hosted.ready() {
                         hosted.rest()
                     } else {
@@ -9211,12 +9220,15 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let list_timing = texture_scope(Texture::MipList);
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
+        drop(list_timing);
+        let resolve_timing = texture_scope(Texture::MipResolve);
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
@@ -9260,6 +9272,8 @@ impl Host {
                 }
             }
         }
+        drop(resolve_timing);
+        let record_timing = texture_scope(Texture::MipRecord);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -9401,6 +9415,8 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        drop(record_timing);
+        let publish_timing = texture_scope(Texture::MipPublish);
         for s in &seen {
             s.hosted.drained();
         }
@@ -9442,6 +9458,8 @@ impl Host {
         drop(seen);
         drop(ops);
         drop(shows);
+        drop(publish_timing);
+        let _descriptor_timing = texture_scope(Texture::MipDescriptors);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
@@ -14087,6 +14105,10 @@ impl HostList {
 
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
+    pub(crate) fn defer_arc_indirect(&self, snapshot: crate::arc_trace::IndirectSnapshot) {
+        self.deferred().arc_indirect.push(snapshot);
+    }
+
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
     }

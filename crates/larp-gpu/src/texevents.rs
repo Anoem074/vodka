@@ -789,14 +789,34 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_inner(by, false)
+    }
+
+    pub(crate) fn texture_for_mip_drain(&self) -> Option<&ID3D12Resource> {
+        self.texture_inner(Maker::Drain, true)
+    }
+
+    fn texture_inner(&self, by: Maker, profile_mip: bool) -> Option<&ID3D12Resource> {
+        use crate::submitzones::{Texture, texture, texture_scope};
+        let mut wait = if profile_mip && self.made.get().is_none() {
+            texture_scope(Texture::MipOnceWait)
+        } else {
+            None
+        };
         self.made
             .get_or_init(|| {
+                drop(wait.take());
                 // One made early is taken; one being made early is waited
                 // for. From here on none is made early.
-                if let Some(made) = self.early.close() {
+                let early = if profile_mip { texture(Texture::MipEarly, || self.early.close()) } else { self.early.close() };
+                if let Some(made) = early {
                     return Some(made);
                 }
-                let made = self.make_texture(by);
+                let made = if profile_mip {
+                    texture(Texture::MipCreate, || self.make_texture(by))
+                } else {
+                    self.make_texture(by)
+                };
                 if made.is_none() {
                     NOT_MADE.fetch_add(1, Relaxed);
                 }

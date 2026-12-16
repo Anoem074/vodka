@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Launcher = (Join-Path $PSScriptRoot '..\..\dist\vodka-win64\vodka-launcher.exe'),
-    [ValidateSet('Trace', 'ExtraOrdering', 'UnmergedBarriers', 'ReducedDepth', 'SingleQueue')]
+    [ValidateSet('Trace', 'ExtraOrdering', 'UnmergedBarriers', 'ReducedDepth', 'SingleQueue', 'IndirectReadback')]
     [string]$Mode = 'Trace',
     [switch]$FrameGenerationOff
 )
@@ -11,7 +11,7 @@ $file = Get-Item -LiteralPath $Launcher
 if ($file.PSIsContainer -or $file.Name -ne 'vodka-launcher.exe') {
     throw 'Select the portable VODKA launcher executable.'
 }
-if ($Mode -eq 'SingleQueue') {
+if ($Mode -in 'SingleQueue', 'IndirectReadback') {
     # The Windows launcher clears inherited LARP_ASYNC_COMPUTE and uses
     # its own Async Compute Queue setting. Verify the effective source.
     $config = Join-Path $file.DirectoryName 'launcher-config.json'
@@ -28,7 +28,7 @@ if ($Mode -eq 'SingleQueue') {
         Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
     }
     if ($saved.launch.asyncCompute -isnot [bool] -or $saved.launch.asyncCompute) {
-        throw 'SingleQueue requires Async Compute Queue Off in the launcher. Save the setting, close VODKA, and rerun. Restore it for the other comparisons.'
+        throw "$Mode requires Async Compute Queue Off in the launcher. Save it, close VODKA, and rerun."
     }
 }
 if (Get-Process vodka-launcher,larp-launcher,vodka -ErrorAction SilentlyContinue) {
@@ -42,11 +42,12 @@ $variables = $process.EnvironmentVariables
 $variables['LARP_D3D12_DRED'] = '1'
 $variables['LARP_ARC_CRASH_TRACE'] = '1'
 $variables['LARP_ARC_PREP_TRACE_MS'] = '30'
-foreach ($key in 'LARP_ARC_DIAG_COMPUTE_BARRIER', 'LARP_ARC_DIAG_LIST_LIMIT',
+foreach ($key in 'LARP_ARC_DIAG_COMPUTE_BARRIER', 'LARP_ARC_DIAG_LIST_LIMIT', 'LARP_ARC_DIAG_INDIRECT_READBACK',
                  'LARP_BARRIER_MERGE', 'LARP_COALESCE_LIST_BARRIERS', 'LARP_ASYNC_COMPUTE') {
     $variables.Remove($key)
 }
 switch ($Mode) {
+    'IndirectReadback' { $variables['LARP_ARC_DIAG_INDIRECT_READBACK'] = '1' }
     'ExtraOrdering' { $variables['LARP_ARC_DIAG_COMPUTE_BARRIER'] = '1' }
     'UnmergedBarriers' {
         $variables['LARP_BARRIER_MERGE'] = '0'

@@ -106,6 +106,17 @@ struct Timings {
 #[derive(Clone, Copy)]
 pub(crate) enum Texture {
     Mips,
+    MipMaintenance,
+    MipTake,
+    MipBurst,
+    MipList,
+    MipResolve,
+    MipOnceWait,
+    MipEarly,
+    MipCreate,
+    MipRecord,
+    MipPublish,
+    MipDescriptors,
     EventsTake,
     EventsUpload,
     FlipAndRetire,
@@ -118,18 +129,25 @@ pub(crate) enum Texture {
 }
 
 pub(crate) fn texture<R>(phase: Texture, f: impl FnOnce() -> R) -> R {
-    let active = threshold().is_some() && TIMINGS.with_borrow(Option::is_some);
-    if !active {
-        return f();
+    let _timing = texture_scope(phase);
+    f()
+}
+
+pub(crate) struct TextureTiming(Texture, Instant);
+
+pub(crate) fn texture_scope(phase: Texture) -> Option<TextureTiming> {
+    (threshold().is_some() && TIMINGS.with_borrow(Option::is_some))
+        .then(|| TextureTiming(phase, Instant::now()))
+}
+
+impl Drop for TextureTiming {
+    fn drop(&mut self) {
+        TIMINGS.with_borrow_mut(|current| {
+            if let Some(current) = current {
+                current.textures[self.0 as usize] += self.1.elapsed();
+            }
+        });
     }
-    let since = Instant::now();
-    let result = f();
-    TIMINGS.with_borrow_mut(|current| {
-        if let Some(current) = current {
-            current.textures[phase as usize] += since.elapsed();
-        }
-    });
-    result
 }
 
 fn threshold() -> Option<Duration> {
@@ -162,7 +180,14 @@ impl Timings {
                 flush_ms = ms(Place::Flush), snapshots_ms = ms(Place::Snapshots),
                 pieces_ms = ms(Place::PiecesSend), texture_ms = ms(Place::TextureSend),
                 small_uploads_ms = ms(Place::SmallSend), card_before_ms = ms(Place::CardBefore),
-                mip_drain_ms = tex(Texture::Mips), event_take_ms = tex(Texture::EventsTake),
+                mip_drain_ms = tex(Texture::Mips),
+                mip_maintenance_ms = tex(Texture::MipMaintenance), mip_take_ms = tex(Texture::MipTake),
+                mip_burst_ms = tex(Texture::MipBurst), mip_list_ms = tex(Texture::MipList),
+                mip_resolve_ms = tex(Texture::MipResolve), mip_once_wait_ms = tex(Texture::MipOnceWait),
+                mip_early_ms = tex(Texture::MipEarly),
+                mip_create_ms = tex(Texture::MipCreate),
+                mip_record_ms = tex(Texture::MipRecord), mip_publish_ms = tex(Texture::MipPublish),
+                mip_descriptors_ms = tex(Texture::MipDescriptors), event_take_ms = tex(Texture::EventsTake),
                 event_upload_ms = tex(Texture::EventsUpload), flip_retire_ms = tex(Texture::FlipAndRetire),
                 reader_wait_ms = tex(Texture::ReaderWait), texture_create_ms = tex(Texture::Create),
                 texture_upload_alloc_ms = tex(Texture::UploadAlloc),

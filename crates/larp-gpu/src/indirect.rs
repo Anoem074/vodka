@@ -1182,17 +1182,27 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a physical Intel Battlemage adapter, synthetic buffers only"]
+    fn battlemage_snapshot_reads_gpu_written_record_at_nonzero_offset() -> windows::core::Result<()> {
+        let device = crate::host::intel_battlemage_test_device()?;
+        let (records, _) = clamp_readback::<4>(&device, PART + 7, 0, true)?;
+        assert_eq!(records, [[PART, 1, 1], [7, 1, 1], [0, 1, 1], [0, 1, 1]]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn check_clamp_readback(device: ID3D12Device) -> windows::core::Result<()> {
-        let (records, words) = clamp_readback::<{ SPLIT as usize }>(&device, 345_600, 0)?;
+        let (records, words) = clamp_readback::<{ SPLIT as usize }>(&device, 345_600, 0, false)?;
         assert_eq!(records, [PART, PART, PART, PART, PART, 17_925].map(|x| [x, 1, 1]));
         assert_eq!(words[0], 345_600 * 64);
         assert_eq!(words[5], 0);
 
-        let (records, words) = clamp_readback::<4>(&device, 2 * PART + 7, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, 2 * PART + 7, 0, false)?;
         assert_eq!(records, [[PART, 1, 1], [PART, 1, 1], [7, 1, 1], [0, 1, 1]]);
         assert_eq!(words[0], (2 * PART + 7) * 64);
 
-        let (records, words) = clamp_readback::<4>(&device, 230_400, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, 230_400, 0, false)?;
         assert_eq!(records, [PART, PART, PART, 33_795].map(|x| [x, 1, 1]));
         assert_eq!(words[0], 230_400 * 64);
         assert_eq!(words[5], 0);
@@ -1200,18 +1210,18 @@ mod tests {
         // Compare the same 480 x 136 full-rate request with #904's eight
         // parts, on isolated buffers only. Never execute the generated work.
         let groups = 480 * 136 * 8;
-        let (records, words) = clamp_readback::<4>(&device, groups, 0)?;
+        let (records, words) = clamp_readback::<4>(&device, groups, 0, false)?;
         assert_eq!(records, [PART, 0, 0, 0].map(|x| [x, 1, 1]));
         assert_eq!(words[0], PART * 64);
         assert_eq!(words[5], 1);
 
         let cost = groups * 64;
-        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost)?;
+        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost, false)?;
         assert_eq!(records, [PART, PART, PART, PART, PART, PART, PART, 63_495].map(|x| [x, 1, 1]));
         assert_eq!(words[0], BUDGET);
         assert_eq!(words[5], 0);
 
-        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost + 1)?;
+        let (records, words) = clamp_readback::<8>(&device, groups, BUDGET - cost + 1, false)?;
         assert_eq!(records, [[0; 3]; 8]);
         assert_eq!(words[0], BUDGET);
         assert_eq!(words[5], 1);
@@ -1223,6 +1233,7 @@ mod tests {
         device: &ID3D12Device,
         groups: u32,
         spent: u32,
+        capture: bool,
     ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
         use crate::host::transition;
         use std::time::{Duration, Instant};
@@ -1234,6 +1245,8 @@ mod tests {
             make_from(device, &clamp_source(N as u32))?
         };
         let split_bytes = N as u64 * PART_BYTES;
+        let dst_offset = if capture { 2048 } else { 0 };
+        let snapshot = capture.then(|| crate::arc_trace::make_readback(device)).transpose()?;
         // Only four tiny committed buffers. No global host, pools, or presentation.
         let buffer = |kind, bytes, state| -> windows::core::Result<ID3D12Resource> {
             let mut desc = crate::poolheap::buffer_desc(bytes);
@@ -1271,7 +1284,7 @@ mod tests {
         )?;
         let dst = buffer(
             D3D12_HEAP_TYPE_DEFAULT,
-            split_bytes,
+            dst_offset + split_bytes,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
         let back = buffer(
@@ -1306,18 +1319,24 @@ mod tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
-                (&dst, 0),
+                (&dst, dst_offset),
                 budget.GetGPUVirtualAddress(),
                 (&upload, 0),
                 None,
                 (2, PART_BYTES as u32, 1),
                 split_flags("2dc364df5d3278b8")
             ));
-            list.ResourceBarrier(&[
-                transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            ]);
-            list.CopyBufferRegion(&back, 0, &dst, 0, split_bytes);
+            if let Some(snapshot) = &snapshot {
+                let enhanced: ID3D12GraphicsCommandList7 = list.cast()?;
+                crate::arc_trace::copy_indirect_record(&enhanced, &dst, dst_offset + PART_BYTES, snapshot);
+                // The resource has transitioned to enhanced access for the
+                // capture. Use the same scoped barrier for this reference copy.
+                crate::barriers::indirect_snapshot_barrier(&enhanced, &dst, true);
+            } else {
+                list.ResourceBarrier(&[transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            list.ResourceBarrier(&[transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &dst, dst_offset, split_bytes);
             list.CopyBufferRegion(&back, split_bytes, &budget, 0, BUDGET_BYTES);
             list.Close()?;
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -1341,7 +1360,10 @@ mod tests {
                 .cast::<[u32; 10]>()
                 .read_unaligned();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
-            eprintln!("AMD clamp readback parts={N} groups={groups} spent={spent}: {records:?}, budget {words:?}");
+            if let Some(snapshot) = &snapshot {
+                assert_eq!(crate::arc_trace::mapped_record(snapshot)?, records[1]);
+            }
+            eprintln!("clamp readback parts={N} groups={groups} spent={spent}: {records:?}, budget {words:?}");
             let probe = cfg!(feature = "diagnostics");
             assert_eq!(words[3], if probe { groups } else { 0 });
             assert_eq!(words[4], u32::from(probe && groups > N as u32 * PART));

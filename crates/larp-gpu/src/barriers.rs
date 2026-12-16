@@ -1410,7 +1410,23 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
+/// Diagnostic-only snapshot of a live argument buffer. Restore visibility
+/// for the original indirect fetch and subsequent writes to the buffer.
+pub(crate) fn indirect_snapshot_barrier(list: &ID3D12GraphicsCommandList7, source: &ID3D12Resource, before: bool) {
+    let (sync, access) = if before {
+        ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])
+    } else {
+        ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
+    };
+    let barrier = Buffer { sync, access, resource: source.as_raw(), offset: 0, size: u64::MAX };
+    record_buffers_on(list, std::slice::from_ref(&barrier));
+}
+
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1418,7 +1434,7 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
 }
 
 fn card_copy_barriers_before(

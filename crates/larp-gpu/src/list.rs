@@ -2803,9 +2803,14 @@ fn execute_indirect_with(
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
     });
     if first {
+        let argument_kind = match args { [[kind, ..]] => Some(*kind), _ => None };
+        // Plain draw, compute and mesh dispatch signatures have no active
+        // union fields. These descriptors are separate from GPU records.
+        let details = (!matches!(argument_kind, Some(0 | 1 | 2 | 10 | 105))).then_some(args);
         tracing::warn!(
             stride,
-            ?args,
+            ?argument_kind,
+            signature_details = ?details,
             max,
             address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),
