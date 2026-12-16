@@ -141,6 +141,24 @@ pub(crate) fn indirect_readback() -> bool {
     })
 }
 
+pub(crate) fn indirect_checkpoints() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = indirect_readback()
+            && std::env::var("LARP_ARC_DIAG_INDIRECT_CHECKPOINT").as_deref() == Ok("1")
+            && !crate::queues::async_compute();
+        if on {
+            tracing::info!("Arc diagnostic: fence checkpoint before world-load compute enabled");
+        }
+        on
+    })
+}
+
+pub(crate) fn claim_indirect_checkpoint() -> bool {
+    static CUTS: AtomicUsize = AtomicUsize::new(0);
+    CUTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).is_ok()
+}
+
 pub(crate) fn rejected_mesh(list: &crate::host::HostList, address: u64, reason: &str) {
     static REJECTIONS: AtomicUsize = AtomicUsize::new(0);
     if REJECTIONS.fetch_add(1, Ordering::Relaxed) < 16 {

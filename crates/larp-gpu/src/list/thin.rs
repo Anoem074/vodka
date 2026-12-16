@@ -2797,8 +2797,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::maybe_cut_back(back_mut(), 4);
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, false));
+                super::dispatch_back(back_mut(), x, y, z, false);
             }
             op if op == Plain::DISPATCH_X as u64 => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
@@ -2812,8 +2811,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::maybe_cut_back(back_mut(), 4);
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, threads));
+                super::dispatch_back(back_mut(), x, y, z, threads);
             }
             op if op == Plain::DISPATCH_MESH as u64 => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");

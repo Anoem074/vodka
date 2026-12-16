@@ -99,6 +99,7 @@ struct Timings {
     since: Instant,
     buckets: [Duration; STAGES],
     textures: [Duration; Texture::Count as usize],
+    texture_calls: [usize; Texture::Count as usize],
 }
 
 /// Subphases of the texture preparation stage. The drain's read and detile
@@ -115,6 +116,10 @@ pub(crate) enum Texture {
     MipEarly,
     MipCreate,
     MipRecord,
+    MipClose,
+    MipQueue,
+    TexheapBudget,
+    TexheapAllocate,
     MipPublish,
     MipDescriptors,
     EventsTake,
@@ -145,6 +150,7 @@ impl Drop for TextureTiming {
         TIMINGS.with_borrow_mut(|current| {
             if let Some(current) = current {
                 current.textures[self.0 as usize] += self.1.elapsed();
+                current.texture_calls[self.0 as usize] += 1;
             }
         });
     }
@@ -186,7 +192,10 @@ impl Timings {
                 mip_resolve_ms = tex(Texture::MipResolve), mip_once_wait_ms = tex(Texture::MipOnceWait),
                 mip_early_ms = tex(Texture::MipEarly),
                 mip_create_ms = tex(Texture::MipCreate),
-                mip_record_ms = tex(Texture::MipRecord), mip_publish_ms = tex(Texture::MipPublish),
+                mip_create_attempts = self.texture_calls[Texture::MipCreate as usize],
+                texheap_budget_ms = tex(Texture::TexheapBudget), texheap_allocate_ms = tex(Texture::TexheapAllocate),
+                mip_record_ms = tex(Texture::MipRecord), mip_close_ms = tex(Texture::MipClose),
+                mip_queue_ms = tex(Texture::MipQueue), mip_publish_ms = tex(Texture::MipPublish),
                 mip_descriptors_ms = tex(Texture::MipDescriptors), event_take_ms = tex(Texture::EventsTake),
                 event_upload_ms = tex(Texture::EventsUpload), flip_retire_ms = tex(Texture::FlipAndRetire),
                 reader_wait_ms = tex(Texture::ReaderWait), texture_create_ms = tex(Texture::Create),
@@ -259,6 +268,7 @@ pub(crate) fn submission() -> Opened {
             since: Instant::now(),
             buckets: [Duration::ZERO; STAGES],
             textures: [Duration::ZERO; Texture::Count as usize],
+            texture_calls: [0; Texture::Count as usize],
         })))
     });
     if !larp_tracy::ON {

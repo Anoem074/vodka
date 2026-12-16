@@ -425,6 +425,10 @@ fn maybe_cut_back(list: &mut Recorded, units: u32) {
         list.cut_units = next;
         return;
     }
+    cut_back(list, units, false);
+}
+
+fn cut_back(list: &mut Recorded, units: u32, checkpoint: bool) {
     let Some(current) = list.host.as_ref() else { return };
     list.state.flush_kept(current);
     if current.untouched() {
@@ -436,13 +440,18 @@ fn maybe_cut_back(list: &mut Recorded, units: u32) {
         ONCE.call_once(|| tracing::warn!("command lists: no host list available to split a long recording; continuing on current list"));
         return;
     };
+    if checkpoint {
+        current.mark_arc_checkpoint();
+    }
     let open = crate::query::hand_over(current);
     current.close();
     list.cut_units = 0;
-    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let total = CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if total <= 4 || total.is_power_of_two() {
-        tracing::info!(parts = list.earlier.len() + 2, "long host command list split (LARP_LIST_CUT): {total} total");
+    if !checkpoint {
+        static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total <= 4 || total.is_power_of_two() {
+            tracing::info!(parts = list.earlier.len() + 2, "long host command list split (LARP_LIST_CUT): {total} total");
+        }
     }
     if let Some(done) = list.host.replace(HostLease::new(fresh)) {
         let waits = std::mem::take(&mut list.gate);
@@ -455,6 +464,27 @@ fn maybe_cut_back(list: &mut Recorded, units: u32) {
             host.note_gpu_work();
         }
         crate::query::take_over(host, open);
+    }
+}
+
+fn dispatch_back(back: &mut Recorded, x: u32, y: u32, z: u32, threads: bool) {
+    if crate::arc_trace::indirect_checkpoints()
+        && back.host.as_ref().is_some_and(|host| !host.compute && host.has_arc_indirect())
+        && back.state.arc_checkpoint_dispatch()
+        && crate::arc_trace::claim_indirect_checkpoint()
+    {
+        cut_back(back, 4, true);
+    } else {
+        maybe_cut_back(back, 4);
+    }
+    with_back_state(back, |host, state| state.dispatch(host, x, y, z, threads));
+}
+
+fn dispatch_recorded(this: This, x: u32, y: u32, z: u32, threads: bool) {
+    let this = thin::for_external(this);
+    if !this.is_null() {
+        // SAFETY: for_external has finished earlier translation, and the recorder owns this list.
+        dispatch_back(unsafe { recording(this) }, x, y, z, threads);
     }
 }
 
@@ -2585,14 +2615,12 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        super::maybe_cut(this, 4);
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        super::dispatch_recorded(this, x, y, z, false);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        super::maybe_cut(this, 4);
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        super::dispatch_recorded(this, x, y, z, threads);
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

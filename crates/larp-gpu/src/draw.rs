@@ -4564,6 +4564,12 @@ impl State {
         };
     }
 
+    pub(crate) fn arc_checkpoint_dispatch(&self) -> bool {
+        crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            .and_then(|pipeline| pipeline.stages.first())
+            .is_some_and(|stage| stage.shader.hash == "741447eb077ae6d3")
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of

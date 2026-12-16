@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add an opt-in Arc queue fence before the recurring world-load compute dispatch so preceding argument snapshots can be read before submitting it. Split texture allocation and mip command-close timings.
 - Clarify rejected mesh signature metadata, add opt-in fenced Arc indirect snapshots, and separate mip-drain worker waits, placement, command recording and publication in CPU diagnostics.
 - Merge upstream v0.7.6 and retain Intel command allocator, CPU detile, copyback, translator and diagnostic policies. Combine upstream sidecar migration with the Windows build-specific shader manifest. Confirm that the recurring Arc world-load hang also occurs with Frame Generation off.
 - Match the ray-binning flag buffer's R8_UINT descriptor in the four compute programs observed using it. Preserve the integer flag value in both bundled replacements and the fallback translator. Honor the explicit Frame Generation Off diagnostic override on Windows and break the texture submission stage down into drain, reader wait, creation, allocation, detiling, upload and descriptor work.

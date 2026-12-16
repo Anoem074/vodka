@@ -2447,6 +2447,47 @@ fn intel_arc_battlemage_device_contract() -> windows::core::Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires isolated Intel Arc B580 D3D12 queues"]
+fn battlemage_checkpoint_leaves_suffix_unsent() -> windows::core::Result<()> {
+    let host = host().expect("D3D12 host");
+    assert_eq!((host_vendor_id(), host_device_id()), (0x8086, 0xe20b));
+    let prefix = host.new_list()?;
+    let suffix = host.new_list()?;
+    let device = &host.device;
+    let mut desc = crate::poolheap::buffer_desc(12);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let mut upload = None;
+    // SAFETY: private buffers and open command lists, all kept through their fences.
+    unsafe {
+        device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut upload)?;
+        let upload: ID3D12Resource = upload.ok_or_else(windows::core::Error::empty)?;
+        let mut data = std::ptr::null_mut();
+        upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data))?;
+        data.cast::<[u32; 3]>().write_unaligned([3, 5, 7]);
+        upload.Unmap(0, None);
+        let back = crate::arc_trace::make_readback(device)?;
+        prefix.list.CopyBufferRegion(&back, 0, &upload, 0, 12);
+        prefix.note_gpu_work();
+        prefix.mark_arc_checkpoint();
+        prefix.close();
+        suffix.close();
+        let native = [Some((*prefix.list).clone()), Some((*suffix.list).clone())];
+        let queue = crate::queues::GRAPHICS;
+        let mut submitted = host.submitted.lock().unwrap();
+        let before = submitted[queue];
+        let tail = host.send_arc_checkpoints(&mut submitted, queue, &native, &[&prefix])?;
+        assert_eq!(tail, &native[1..]);
+        assert_eq!(submitted[queue], before + 1);
+        assert!(host.fences[queue].GetCompletedValue() >= before + 1);
+        assert_eq!(crate::arc_trace::mapped_record(&back)?, [3, 5, 7]);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a D3D12 device with WriteBufferImmediate"]
 fn indirect_budget_only_maps_counters_for_diagnostics() {
@@ -5018,6 +5059,7 @@ struct Deferred {
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
     arc_indirect: Vec<crate::arc_trace::IndirectSnapshot>,
+    arc_checkpoint: bool,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5139,6 +5181,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             arc_indirect,
+            arc_checkpoint,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -5168,6 +5211,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         arc_indirect.reuse();
+        *arc_checkpoint = false;
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -7956,9 +8000,7 @@ fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
     if crate::arc_trace::indirect_readback() {
-        for snapshot in std::mem::take(&mut list.deferred().arc_indirect) {
-            snapshot.land();
-        }
+        list.land_arc_indirect();
     }
     let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
     if !texture_backs.is_empty() {
@@ -9400,12 +9442,15 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
+                texture(Texture::MipClose, || crate::submitzones::host(|| list.Close()))?;
+                texture(Texture::MipQueue, || -> windows::core::Result<()> {
                     if let Some(batch) = coalesce.as_deref_mut() {
                         batch.push(list.cast()?);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
                     }
                     Ok(())
                 })?;
@@ -11003,6 +11048,41 @@ impl Host {
         self.signal(submitted, queue)
     }
 
+    /// Send only through a diagnostic cut and wait for its own queue fence.
+    /// The remaining closed lists have not been submitted and cannot remove
+    /// the device before the CPU reads this prefix's private snapshots.
+    fn send_arc_checkpoints<'a>(
+        &self, submitted: &mut [u64; 2], queue: usize,
+        lists: &'a [Option<ID3D12CommandList>], checkpoints: &[&HostList],
+    ) -> windows::core::Result<&'a [Option<ID3D12CommandList>]> {
+        if checkpoints.is_empty() {
+            return Ok(lists);
+        }
+        let mut start = 0;
+        for (i, native) in lists.iter().enumerate() {
+            let Some(native) = native else { continue };
+            let Some(prefix) = checkpoints.iter().find(|host| (*host.list).as_raw() == native.as_raw()) else { continue };
+            let end = i + 1;
+            let value = self.send_lists(submitted, queue, &lists[start..end])?;
+            tracing::info!(queue, list_id = prefix.id(), fence = value, "Arc diagnostic: waiting for indirect checkpoint fence");
+            // SAFETY: the submission lock owns the queue's fence sequence and this event.
+            // Device removal also wakes a fence event, so check the device before mapping.
+            unsafe { self.fences[queue].SetEventOnCompletion(value, self.event)? };
+            wait_card(self.event, "the Arc indirect checkpoint");
+            // SAFETY: plain status and fence queries on our live objects.
+            unsafe {
+                self.device.GetDeviceRemovedReason()?;
+                if self.fences[queue].GetCompletedValue() < value {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
+            }
+            prefix.land_arc_indirect();
+            tracing::info!(queue, list_id = prefix.id(), fence = value, "Arc diagnostic: indirect checkpoint completed before dispatch");
+            start = end;
+        }
+        Ok(&lists[start..])
+    }
+
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
     /// in `lists`, rising, each below its length) go to the queue with the
     /// fence signalled behind them, then the rest as `send_lists` sends
@@ -11017,6 +11097,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        checkpoints: &[&HostList],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -11024,9 +11105,12 @@ impl Host {
         for action in actions {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
+                    let group = self.send_arc_checkpoints(submitted, queue, &lists[a..b], checkpoints)?;
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    if !group.is_empty() {
+                        unsafe { crate::residency::execute(&self.queues[queue], group) };
+                    }
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -11041,7 +11125,8 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let tail = self.send_arc_checkpoints(submitted, queue, &lists[start..], checkpoints)?;
+        let last = self.send_lists(submitted, queue, tail)?;
         Ok((marks, last))
     }
 
@@ -12103,6 +12188,11 @@ impl Host {
         } else {
             None
         };
+        let checkpoints: Vec<_> = if crate::arc_trace::indirect_checkpoints() {
+            runs.iter().copied().filter(|list| list.deferred().arc_checkpoint).collect()
+        } else {
+            Vec::new()
+        };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -12130,7 +12220,7 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &checkpoints)
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -12143,6 +12233,10 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
+                Err(e) if !checkpoints.is_empty() => fail(format_args!(
+                    "a submission with an Arc indirect checkpoint failed ({e}){}",
+                    self.removal_data(runs),
+                )),
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             if let Some(ref mut prelude) = prelude_sends {
@@ -12232,7 +12326,8 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_arc_checkpoints(&mut submitted, crate::queues::GRAPHICS, group, &checkpoints)
+                    .and_then(|tail| self.send_lists(&mut submitted, crate::queues::GRAPHICS, tail)).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -12276,6 +12371,10 @@ impl Host {
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
                     // is freed on that count, under lists that may run.
+                    Err(e) if !checkpoints.is_empty() => fail(format_args!(
+                        "a synchronous submission with an Arc indirect checkpoint failed ({e}){}",
+                        self.removal_data(runs),
+                    )),
                     Err(e) => fail(format_args!("a synchronous submission could not be sent and waited for ({e})")),
                 }
             }
@@ -14105,6 +14204,21 @@ impl HostList {
 
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
+    pub(crate) fn has_arc_indirect(&self) -> bool {
+        !self.deferred().arc_indirect.is_empty()
+    }
+
+    pub(crate) fn mark_arc_checkpoint(&self) {
+        self.deferred().arc_checkpoint = true;
+    }
+
+    fn land_arc_indirect(&self) {
+        let snapshots = std::mem::take(&mut self.deferred().arc_indirect);
+        for snapshot in snapshots {
+            snapshot.land();
+        }
+    }
+
     pub(crate) fn defer_arc_indirect(&self, snapshot: crate::arc_trace::IndirectSnapshot) {
         self.deferred().arc_indirect.push(snapshot);
     }
