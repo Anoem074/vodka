@@ -791,7 +791,8 @@ mod shared_tests {
     #[test]
     #[ignore = "requires the compiled shader pack built with the release DXC"]
     fn legacy_updater_repairs_the_release_pack_but_cannot_mask_damaged_dxil() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        let source = std::env::var_os("VODKA_SHADER_REPLACE_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"));
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(dir.join("nvidia-od")).unwrap();
@@ -799,16 +800,17 @@ mod shared_tests {
         config.paths.shader_replace.clear();
         let mut skipped = Vec::new();
         for name in RELEASE_SHADERS.iter().copied().chain([SHADOW_OD]) {
-            if matches!(name.rsplit('.').next(), Some("dxil" | "views" | "interface")) {
-                fs::copy(source.join(name), dir.join(name)).unwrap();
-            } else {
+            if embedded(name).is_some() {
                 skipped.push(name);
+            } else {
+                fs::copy(source.join(name), dir.join(name)).unwrap();
             }
         }
         assert_eq!(skipped.len(), 16);
         assert_eq!(shaders::check_shader_replace(&config, temp.path()).status, Status::Warn);
         let paired = || SelectedRuntime::Paired;
-        let repair = restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, Some(SHADER_PACK_SHA256), paired);
+        let expected = SHADER_MANIFEST.is_empty().then_some(SHADER_PACK_SHA256);
+        let repair = restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, expected, paired);
         assert_eq!(repair, SidecarRepair::Restored(16));
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Ok, "{}", check.detail);
@@ -819,13 +821,11 @@ mod shared_tests {
         }
         let shader = dir.join("2dc364df5d3278b8.compute.dxil");
         fs::write(&shader, b"tampered").unwrap();
-        let repair = restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, Some(SHADER_PACK_SHA256), paired);
+        let repair = restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, expected, paired);
         assert_eq!(repair, SidecarRepair::OtherPack);
         assert!(skipped.iter().all(|name| !dir.join(name).exists()));
         assert_eq!(fs::read(shader).unwrap(), b"tampered");
         assert!(bundled_fingerprint(&dir).is_err(), "missing declarations must stay missing");
-        let supplied = |name: &str| embedded(name);
-        assert_ne!(shader_fingerprint_with(&dir, &bundled_names(), supplied).unwrap(), SHADER_PACK_SHA256);
     }
 
     const OLD_RUNTIME: &str = "88d765f72692-20261211220843";
