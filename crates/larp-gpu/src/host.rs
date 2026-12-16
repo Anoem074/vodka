@@ -2451,6 +2451,7 @@ fn intel_arc_battlemage_device_contract() -> windows::core::Result<()> {
 #[test]
 #[ignore = "requires isolated Intel Arc B580 D3D12 queues"]
 fn battlemage_checkpoint_leaves_suffix_unsent() -> windows::core::Result<()> {
+    assert!(!crate::queues::async_compute(), "run with LARP_ASYNC_COMPUTE=0");
     let host = host().expect("D3D12 host");
     assert_eq!((host_vendor_id(), host_device_id()), (0x8086, 0xe20b));
     let prefix = host.new_list()?;
@@ -2476,14 +2477,15 @@ fn battlemage_checkpoint_leaves_suffix_unsent() -> windows::core::Result<()> {
         prefix.close();
         suffix.close();
         let native = [Some((*prefix.list).clone()), Some((*suffix.list).clone())];
-        let queue = crate::queues::GRAPHICS;
         let mut submitted = host.submitted.lock().unwrap();
-        let before = submitted[queue];
-        let tail = host.send_arc_checkpoints(&mut submitted, queue, &native, &[&prefix])?;
-        assert_eq!(tail, &native[1..]);
-        assert_eq!(submitted[queue], before + 1);
-        assert!(host.fences[queue].GetCompletedValue() >= before + 1);
-        assert_eq!(crate::arc_trace::mapped_record(&back)?, [3, 5, 7]);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let before = submitted[queue];
+            let tail = host.send_arc_checkpoints(&mut submitted, queue, &native, &[&prefix])?;
+            assert_eq!(tail, &native[1..]);
+            assert_eq!(submitted[queue], before + 1);
+            assert!(host.fences[queue].GetCompletedValue() >= before + 1);
+            assert_eq!(crate::arc_trace::mapped_record(&back)?, [3, 5, 7]);
+        }
     }
     Ok(())
 }

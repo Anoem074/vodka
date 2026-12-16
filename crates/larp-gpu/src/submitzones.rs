@@ -345,6 +345,7 @@ mod tests {
         let mut timings = Timings {
             place: Place::Steps, since: start, buckets: [Duration::ZERO; STAGES],
             textures: [Duration::ZERO; Texture::Count as usize],
+            texture_calls: [0; Texture::Count as usize],
         };
         timings.charge(start + Duration::from_millis(100));
         timings.place = Place::Snapshots;
